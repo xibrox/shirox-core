@@ -70,6 +70,8 @@ pub struct ListState {
     pub status: Option<ListStatus>,
     pub progress: i32,
     pub repeat: i32,
+    /// How many chapters a manga has, once AniList knows.
+    pub chapters: Option<i32>,
 }
 
 /// One show on the user's list.
@@ -233,20 +235,18 @@ struct RawListEntry {
     media: RawMedia,
 }
 
+/// A status this doesn't know is an error, so it can't pass for a show that isn't on the list.
 fn parse_state(body: &str) -> Result<ListState, AniListError> {
     let media = checked(decode::<RawEntryData>(body)?)?
         .Media
         .ok_or(AniListError::NoData)?;
-    state_of(media.media_list_entry)
-}
-
-/// A status this doesn't know is an error, so it can't pass for a show that isn't on the list.
-fn state_of(entry: Option<RawEntry>) -> Result<ListState, AniListError> {
-    let Some(entry) = entry else {
+    let chapters = media.chapters;
+    let Some(entry) = media.media_list_entry else {
         return Ok(ListState {
             status: None,
             progress: 0,
             repeat: 0,
+            chapters,
         });
     };
     let status = entry
@@ -260,6 +260,7 @@ fn state_of(entry: Option<RawEntry>) -> Result<ListState, AniListError> {
         status: Some(status),
         progress: entry.progress.unwrap_or(0),
         repeat: entry.repeat.unwrap_or(0),
+        chapters,
     })
 }
 
@@ -356,7 +357,7 @@ impl AniListClient {
     pub fn list_state(&self, token: String, media_id: i64) -> Result<ListState, AniListError> {
         parse_state(&self.post_as(
             Some(&token),
-            "query ($id: Int) { Media(id: $id) { mediaListEntry { status progress repeat } } }",
+            "query ($id: Int) { Media(id: $id) { chapters mediaListEntry { status progress repeat } } }",
             json!({ "id": media_id }),
         )?)
     }
@@ -428,17 +429,8 @@ impl AniListClient {
         media_id: i64,
         chapter: i32,
     ) -> Result<TrackResult, AniListError> {
-        let body = self.post_as(
-            Some(&token),
-            "query ($id: Int) { Media(id: $id) { chapters mediaListEntry { status progress repeat } } }",
-            json!({ "id": media_id }),
-        )?;
-        let media = checked(decode::<RawEntryData>(&body)?)?
-            .Media
-            .ok_or(AniListError::NoData)?;
-        let total = media.chapters;
-        let entry = state_of(media.media_list_entry)?;
-        match decide_manga(entry.status, entry.progress, chapter, total) {
+        let entry = self.list_state(token.clone(), media_id)?;
+        match decide_manga(entry.status, entry.progress, chapter, entry.chapters) {
             Decision::Skip => Ok(TrackResult::Skipped),
             Decision::Write {
                 status, progress, ..
@@ -602,15 +594,20 @@ mod tests {
     #[test]
     fn a_show_off_the_list_differs_from_an_unreadable_entry() {
         let state = |entry: serde_json::Value| {
-            parse_state(&json!({ "data": { "Media": { "mediaListEntry": entry } } }).to_string())
+            parse_state(
+                &json!({ "data": { "Media": { "chapters": 61, "mediaListEntry": entry } } })
+                    .to_string(),
+            )
         };
-        assert_eq!(state(json!(null)).unwrap().status, None);
+        let off = state(json!(null)).unwrap();
+        assert_eq!((off.status, off.chapters), (None, Some(61)));
         assert_eq!(
             state(json!({ "status": "REPEATING", "progress": 4, "repeat": 2 })),
             Ok(ListState {
                 status: Some(Repeating),
                 progress: 4,
-                repeat: 2
+                repeat: 2,
+                chapters: Some(61)
             })
         );
         assert!(state(json!({ "status": "NEW", "progress": 4 })).is_err());
