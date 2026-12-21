@@ -64,6 +64,14 @@ pub enum TrackResult {
     },
 }
 
+/// Where a show is on the user's list; no status means it isn't on it.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ListState {
+    pub status: Option<ListStatus>,
+    pub progress: i32,
+    pub repeat: i32,
+}
+
 /// One show on the user's list.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ListEntry {
@@ -178,6 +186,33 @@ struct RawListEntry {
     media: RawMedia,
 }
 
+/// A status this doesn't know is an error, so it can't pass for a show that isn't on the list.
+fn parse_state(body: &str) -> Result<ListState, AniListError> {
+    let entry = checked(decode::<RawEntryData>(body)?)?
+        .Media
+        .ok_or(AniListError::NoData)?
+        .media_list_entry;
+    let Some(entry) = entry else {
+        return Ok(ListState {
+            status: None,
+            progress: 0,
+            repeat: 0,
+        });
+    };
+    let status = entry
+        .status
+        .as_deref()
+        .and_then(ListStatus::parse)
+        .ok_or_else(|| AniListError::Decode {
+            detail: format!("list status {:?}", entry.status),
+        })?;
+    Ok(ListState {
+        status: Some(status),
+        progress: entry.progress.unwrap_or(0),
+        repeat: entry.repeat.unwrap_or(0),
+    })
+}
+
 /// Every show once, most recently changed first. AniList repeats a show in each custom list it is
 /// on, and one hidden from the status lists is only in those.
 fn parse_list(body: &str) -> Result<Vec<ListEntry>, AniListError> {
@@ -256,6 +291,41 @@ impl AniListClient {
         parse_list(&body)
     }
 
+    /// Where a show is on the signed-in user's list.
+    pub fn list_state(&self, token: String, media_id: i64) -> Result<ListState, AniListError> {
+        parse_state(&self.post_as(
+            Some(&token),
+            "query ($id: Int) { Media(id: $id) { mediaListEntry { status progress repeat } } }",
+            json!({ "id": media_id }),
+        )?)
+    }
+
+    /// Sets a show's status and progress, adding it to the list if needed. Without `repeat` the
+    /// rewatch count stays as it is, and so does everything else on the entry.
+    pub fn save_entry(
+        &self,
+        token: String,
+        media_id: i64,
+        status: ListStatus,
+        progress: i32,
+        repeat: Option<i32>,
+    ) -> Result<(), AniListError> {
+        let mut variables =
+            json!({ "mediaId": media_id, "status": status.api(), "progress": progress });
+        if let Some(repeat) = repeat {
+            variables["repeat"] = json!(repeat);
+        }
+        let body = self.post_as(
+            Some(&token),
+            "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int) {
+               SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat) { id }
+             }",
+            variables,
+        )?;
+        checked(decode::<serde_json::Value>(&body)?)?;
+        Ok(())
+    }
+
     /// Records a watched episode on the signed-in user's list. An airing show is never completed,
     /// whatever its episode count says, since more episodes are coming.
     pub fn track_episode(
@@ -267,25 +337,11 @@ impl AniListClient {
         is_airing: bool,
         never_reduce: bool,
     ) -> Result<TrackResult, AniListError> {
-        let body = self.post_as(
-            Some(&token),
-            "query ($id: Int) { Media(id: $id) { mediaListEntry { status progress repeat } } }",
-            json!({ "id": media_id }),
-        )?;
-        let entry = checked(decode::<RawEntryData>(&body)?)?
-            .Media
-            .ok_or(AniListError::NoData)?
-            .media_list_entry;
-        let status = entry
-            .as_ref()
-            .and_then(|e| e.status.as_deref())
-            .and_then(ListStatus::parse);
-        let progress = entry.as_ref().and_then(|e| e.progress).unwrap_or(0);
-        let repeat = entry.as_ref().and_then(|e| e.repeat).unwrap_or(0);
+        let entry = self.list_state(token.clone(), media_id)?;
         let is_completed = !is_airing && total_episodes == Some(episode);
         match decide(
-            status,
-            progress,
+            entry.status,
+            entry.progress,
             episode,
             total_episodes,
             is_completed,
@@ -297,19 +353,8 @@ impl AniListClient {
                 progress,
                 increment_repeat,
             } => {
-                let mut variables =
-                    json!({ "mediaId": media_id, "status": status.api(), "progress": progress });
-                if increment_repeat {
-                    variables["repeat"] = json!(repeat + 1);
-                }
-                let body = self.post_as(
-                    Some(&token),
-                    "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int) {
-                       SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat) { id }
-                     }",
-                    variables,
-                )?;
-                checked(decode::<serde_json::Value>(&body)?)?;
+                let repeat = increment_repeat.then_some(entry.repeat + 1);
+                self.save_entry(token, media_id, status, progress, repeat)?;
                 Ok(TrackResult::Saved { status, progress })
             }
         }
@@ -417,6 +462,24 @@ mod tests {
             parse_list(r#"{"data":{"MediaListCollection":null}}"#),
             Err(AniListError::NoData)
         );
+    }
+
+    #[test]
+    fn a_show_off_the_list_differs_from_an_unreadable_entry() {
+        let state = |entry: serde_json::Value| {
+            parse_state(&json!({ "data": { "Media": { "mediaListEntry": entry } } }).to_string())
+        };
+        assert_eq!(state(json!(null)).unwrap().status, None);
+        assert_eq!(
+            state(json!({ "status": "REPEATING", "progress": 4, "repeat": 2 })),
+            Ok(ListState {
+                status: Some(Repeating),
+                progress: 4,
+                repeat: 2
+            })
+        );
+        assert!(state(json!({ "status": "NEW", "progress": 4 })).is_err());
+        assert!(parse_state(r#"{"data":{"Media":null}}"#).is_err());
     }
 
     #[test]
