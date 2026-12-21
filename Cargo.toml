@@ -1,0 +1,40 @@
+[package]
+name = "shirox-core"
+version = "0.1.0"
+edition = "2024"
+description = "Platform-neutral core of Shirox, shared by the Apple and Android apps through UniFFI"
+
+[lib]
+name = "shirox_core"
+# cdylib for Android (.so), staticlib for Apple (XCFramework later), lib for cargo test.
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Only the bindings generator needs uniffi's CLI; keeping it optional keeps it out of the app library.
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+aes = "0.8"
+base64 = "0.23.1"
+cbc = { version = "0.1", features = ["alloc"] }
+rquickjs = { version = "0.15.0", features = ["parallel"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uniffi = "0.33"
+ureq = { version = "3", features = ["json", "cookies"] }
+url = "2"
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+
+# rquickjs ships no prebuilt bindings for Android (or iOS), so they're generated with bindgen there.
+[target.'cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))'.dependencies]
+rquickjs = { version = "0.15.0", features = ["parallel", "bindgen"] }

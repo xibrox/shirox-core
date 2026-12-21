@@ -1,0 +1,439 @@
+//! Signing in to AniList and moving its list along as episodes are watched. Ported from
+//! AniListAuthManager.swift and ContinueWatchingManager.remoteTrackDecision.
+
+use std::collections::HashSet;
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::anilist::{AniListClient, AniListError, Media, RawMedia, checked, decode};
+
+/// The app's AniList client (the same as the Apple app's); the token comes back to shirox://auth.
+pub const ANILIST_CLIENT_ID: &str = "38624";
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Viewer {
+    pub id: i64,
+    pub name: String,
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ListStatus {
+    Current,
+    Planning,
+    Completed,
+    Dropped,
+    Paused,
+    Repeating,
+}
+
+impl ListStatus {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "CURRENT" => Self::Current,
+            "PLANNING" => Self::Planning,
+            "COMPLETED" => Self::Completed,
+            "DROPPED" => Self::Dropped,
+            "PAUSED" => Self::Paused,
+            "REPEATING" => Self::Repeating,
+            _ => return None,
+        })
+    }
+
+    fn api(self) -> &'static str {
+        match self {
+            Self::Current => "CURRENT",
+            Self::Planning => "PLANNING",
+            Self::Completed => "COMPLETED",
+            Self::Dropped => "DROPPED",
+            Self::Paused => "PAUSED",
+            Self::Repeating => "REPEATING",
+        }
+    }
+}
+
+/// What watching an episode did to the AniList entry.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum TrackResult {
+    /// Already at or past that episode, and progress is never lowered.
+    Skipped,
+    Saved {
+        status: ListStatus,
+        progress: i32,
+    },
+}
+
+/// One show on the user's list.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ListEntry {
+    pub media: Media,
+    pub status: ListStatus,
+    pub progress: i32,
+}
+
+#[derive(Debug, PartialEq)]
+enum Decision {
+    Skip,
+    Write {
+        status: ListStatus,
+        progress: i32,
+        increment_repeat: bool,
+    },
+}
+
+/// The same rules as the Apple app: a finished show starts a rewatch, the last episode
+/// completes it, and with `never_reduce` an episode at or below the tracked one changes nothing.
+fn decide(
+    current: Option<ListStatus>,
+    current_progress: i32,
+    episode: i32,
+    total_episodes: Option<i32>,
+    is_completed: bool,
+    never_reduce: bool,
+) -> Decision {
+    let write = |status, increment_repeat| Decision::Write {
+        status,
+        progress: episode,
+        increment_repeat,
+    };
+    match current {
+        Some(ListStatus::Completed) if total_episodes == Some(1) => {
+            write(ListStatus::Completed, true)
+        }
+        Some(ListStatus::Completed) => write(ListStatus::Repeating, true),
+        Some(ListStatus::Repeating) if is_completed => write(ListStatus::Completed, false),
+        _ if never_reduce && episode <= current_progress => Decision::Skip,
+        Some(ListStatus::Repeating) => write(ListStatus::Repeating, false),
+        _ => write(
+            if is_completed {
+                ListStatus::Completed
+            } else {
+                ListStatus::Current
+            },
+            false,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[allow(non_snake_case)]
+struct RawViewerData {
+    Viewer: Option<RawViewer>,
+}
+
+#[derive(Deserialize)]
+struct RawViewer {
+    id: i64,
+    name: String,
+    avatar: Option<RawAvatar>,
+}
+
+#[derive(Deserialize)]
+struct RawAvatar {
+    large: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[allow(non_snake_case)]
+struct RawEntryData {
+    Media: Option<RawEntryMedia>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawEntryMedia {
+    media_list_entry: Option<RawEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawEntry {
+    status: Option<String>,
+    progress: Option<i32>,
+    repeat: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[allow(non_snake_case)]
+struct RawListData {
+    MediaListCollection: Option<RawCollection>,
+}
+
+#[derive(Deserialize)]
+struct RawCollection {
+    lists: Vec<RawList>,
+}
+
+#[derive(Deserialize)]
+struct RawList {
+    entries: Vec<RawListEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawListEntry {
+    status: Option<String>,
+    progress: Option<i32>,
+    updated_at: Option<i64>,
+    media: RawMedia,
+}
+
+/// Every show once, most recently changed first. AniList repeats a show in each custom list it is
+/// on, and one hidden from the status lists is only in those.
+fn parse_list(body: &str) -> Result<Vec<ListEntry>, AniListError> {
+    let mut raw: Vec<RawListEntry> = checked(decode::<RawListData>(body)?)?
+        .MediaListCollection
+        .ok_or(AniListError::NoData)?
+        .lists
+        .into_iter()
+        .flat_map(|list| list.entries)
+        .collect();
+    raw.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    let mut seen = HashSet::new();
+    Ok(raw
+        .into_iter()
+        .filter_map(|e| {
+            let status = ListStatus::parse(e.status.as_deref()?)?;
+            seen.insert(e.media.id).then(|| ListEntry {
+                media: e.media.into(),
+                status,
+                progress: e.progress.unwrap_or(0),
+            })
+        })
+        .collect())
+}
+
+/// The page that signs in to AniList and sends the token to shirox://auth#access_token=….
+#[uniffi::export]
+pub fn anilist_login_url() -> String {
+    format!(
+        "https://anilist.co/api/v2/oauth/authorize?client_id={ANILIST_CLIENT_ID}&response_type=token"
+    )
+}
+
+/// The token in a shirox://auth#access_token=… address, if it carries one.
+#[uniffi::export]
+pub fn anilist_token_from_callback(url: String) -> Option<String> {
+    let (_, fragment) = url.split_once('#')?;
+    fragment
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("access_token="))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+#[uniffi::export]
+impl AniListClient {
+    /// The user a token signs in as.
+    pub fn viewer(&self, token: String) -> Result<Viewer, AniListError> {
+        let body = self.post_as(
+            Some(&token),
+            "query { Viewer { id name avatar { large } } }",
+            json!({}),
+        )?;
+        let viewer = checked(decode::<RawViewerData>(&body)?)?
+            .Viewer
+            .ok_or(AniListError::NoData)?;
+        Ok(Viewer {
+            id: viewer.id,
+            name: viewer.name,
+            avatar: viewer.avatar.and_then(|a| a.large),
+        })
+    }
+
+    /// The signed-in user's anime list.
+    pub fn anime_list(&self, token: String) -> Result<Vec<ListEntry>, AniListError> {
+        // By id rather than the name kept at sign-in, which the user can change.
+        let user = self.viewer(token.clone())?.id;
+        let body = self.post_as(
+            Some(&token),
+            "query ($user: Int) { MediaListCollection(userId: $user, type: ANIME) { lists { entries {
+               status progress updatedAt
+               media { id title { romaji english native } coverImage { large extraLarge } episodes status }
+             } } } }",
+            json!({ "user": user }),
+        )?;
+        parse_list(&body)
+    }
+
+    /// Records a watched episode on the signed-in user's list. An airing show is never completed,
+    /// whatever its episode count says, since more episodes are coming.
+    pub fn track_episode(
+        &self,
+        token: String,
+        media_id: i64,
+        episode: i32,
+        total_episodes: Option<i32>,
+        is_airing: bool,
+        never_reduce: bool,
+    ) -> Result<TrackResult, AniListError> {
+        let body = self.post_as(
+            Some(&token),
+            "query ($id: Int) { Media(id: $id) { mediaListEntry { status progress repeat } } }",
+            json!({ "id": media_id }),
+        )?;
+        let entry = checked(decode::<RawEntryData>(&body)?)?
+            .Media
+            .ok_or(AniListError::NoData)?
+            .media_list_entry;
+        let status = entry
+            .as_ref()
+            .and_then(|e| e.status.as_deref())
+            .and_then(ListStatus::parse);
+        let progress = entry.as_ref().and_then(|e| e.progress).unwrap_or(0);
+        let repeat = entry.as_ref().and_then(|e| e.repeat).unwrap_or(0);
+        let is_completed = !is_airing && total_episodes == Some(episode);
+        match decide(
+            status,
+            progress,
+            episode,
+            total_episodes,
+            is_completed,
+            never_reduce,
+        ) {
+            Decision::Skip => Ok(TrackResult::Skipped),
+            Decision::Write {
+                status,
+                progress,
+                increment_repeat,
+            } => {
+                let mut variables =
+                    json!({ "mediaId": media_id, "status": status.api(), "progress": progress });
+                if increment_repeat {
+                    variables["repeat"] = json!(repeat + 1);
+                }
+                let body = self.post_as(
+                    Some(&token),
+                    "mutation ($mediaId: Int, $status: MediaListStatus, $progress: Int, $repeat: Int) {
+                       SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, repeat: $repeat) { id }
+                     }",
+                    variables,
+                )?;
+                checked(decode::<serde_json::Value>(&body)?)?;
+                Ok(TrackResult::Saved { status, progress })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ListStatus::*;
+
+    fn write(status: ListStatus, progress: i32, increment_repeat: bool) -> Decision {
+        Decision::Write {
+            status,
+            progress,
+            increment_repeat,
+        }
+    }
+
+    #[test]
+    fn a_new_show_goes_on_watching() {
+        assert_eq!(
+            decide(None, 0, 1, Some(12), false, true),
+            write(Current, 1, false)
+        );
+        assert_eq!(
+            decide(Some(Planning), 0, 3, Some(12), false, true),
+            write(Current, 3, false)
+        );
+    }
+
+    #[test]
+    fn the_last_episode_completes() {
+        assert_eq!(
+            decide(Some(Current), 11, 12, Some(12), true, true),
+            write(Completed, 12, false)
+        );
+    }
+
+    #[test]
+    fn never_reduce_skips_earlier_episodes() {
+        assert_eq!(
+            decide(Some(Current), 5, 3, Some(12), false, true),
+            Decision::Skip
+        );
+        assert_eq!(
+            decide(Some(Current), 5, 5, Some(12), false, true),
+            Decision::Skip
+        );
+        assert_eq!(
+            decide(Some(Current), 5, 3, Some(12), false, false),
+            write(Current, 3, false)
+        );
+    }
+
+    #[test]
+    fn a_finished_show_starts_a_rewatch() {
+        assert_eq!(
+            decide(Some(Completed), 12, 1, Some(12), false, true),
+            write(Repeating, 1, true)
+        );
+        // A movie stays completed and counts one more viewing.
+        assert_eq!(
+            decide(Some(Completed), 1, 1, Some(1), true, true),
+            write(Completed, 1, true)
+        );
+    }
+
+    #[test]
+    fn a_rewatch_moves_on_and_completes() {
+        assert_eq!(
+            decide(Some(Repeating), 3, 4, Some(12), false, true),
+            write(Repeating, 4, false)
+        );
+        assert_eq!(
+            decide(Some(Repeating), 3, 2, Some(12), false, true),
+            Decision::Skip
+        );
+        assert_eq!(
+            decide(Some(Repeating), 11, 12, Some(12), true, true),
+            write(Completed, 12, false)
+        );
+    }
+
+    #[test]
+    fn the_list_has_each_show_once_newest_first() {
+        let entry = |id: i64, status: &str, updated: i64| {
+            json!({ "status": status, "progress": 3, "updatedAt": updated,
+                "media": { "id": id, "title": { "romaji": "A", "english": null, "native": null }, "episodes": 12 } })
+        };
+        let body = json!({ "data": { "MediaListCollection": { "lists": [
+            { "entries": [entry(1, "CURRENT", 10), entry(2, "PLANNING", 30)] },
+            // A custom list: one repeat, and one show hidden from the status lists.
+            { "entries": [entry(1, "CURRENT", 10), entry(3, "COMPLETED", 20)] },
+        ] } } });
+        let list = parse_list(&body.to_string()).unwrap();
+        assert_eq!(
+            list.iter()
+                .map(|e| (e.media.id, e.status))
+                .collect::<Vec<_>>(),
+            [(2, Planning), (3, Completed), (1, Current)]
+        );
+        assert_eq!((list[2].progress, list[2].media.episodes), (3, Some(12)));
+        assert_eq!(
+            parse_list(r#"{"data":{"MediaListCollection":null}}"#),
+            Err(AniListError::NoData)
+        );
+    }
+
+    #[test]
+    fn the_token_comes_from_the_fragment() {
+        assert_eq!(
+            anilist_token_from_callback(
+                "shirox://auth#access_token=abc.def&token_type=Bearer&expires_in=31536000".into()
+            ),
+            Some("abc.def".into())
+        );
+        assert_eq!(
+            anilist_token_from_callback("shirox://auth?error=access_denied".into()),
+            None
+        );
+        assert_eq!(
+            anilist_token_from_callback("shirox://auth#access_token=".into()),
+            None
+        );
+    }
+}

@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "dev.shirox.core"
+# Android 7 and 8 (API 24-27, still common on TV boxes) lack Reference.reachabilityFence.
+java_8_compatible = true

@@ -1,0 +1,1003 @@
+//! Shirox modules: the JavaScript scrapers that find a show on a site, list its episodes and pull
+//! out stream URLs. Ported from ModuleJSRunner.swift and JSEngine+Streams.swift, on QuickJS
+//! instead of JavaScriptCore. Calls block (network and script), so apps call them off the main thread.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rquickjs::{Context, Ctx, Function, Promise, Runtime, Value, promise::PromiseState};
+use serde::Deserialize;
+use serde_json::{Map, Value as Json, json};
+
+/// What Shirox sends unless told otherwise (NetworkUserAgent.standard in the Swift app).
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// An untrusted module promise that never settles must not hold a call forever.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_LOG_LINES: usize = 300;
+
+#[derive(Debug, PartialEq, thiserror::Error, uniffi::Error)]
+pub enum ModuleError {
+    #[error("{detail}")]
+    Network { detail: String },
+    #[error("not a module: {detail}")]
+    BadManifest { detail: String },
+    #[error("the module has no {name} function")]
+    MissingFunction { name: String },
+    #[error("{detail}")]
+    Script { detail: String },
+    #[error("the module took too long to answer")]
+    TimedOut,
+    #[error("the module's answer couldn't be read: {detail}")]
+    BadResult { detail: String },
+}
+
+// MARK: - Manifest
+
+/// A module's JSON manifest. Luna-style manifests spell `iconURL`/`scriptURL` and omit `baseUrl`.
+#[derive(Debug, Clone, PartialEq, Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleManifest {
+    pub source_name: String,
+    #[serde(alias = "iconURL")]
+    pub icon_url: Option<String>,
+    pub version: String,
+    pub base_url: Option<String>,
+    pub search_base_url: Option<String>,
+    #[serde(alias = "scriptURL")]
+    pub script_url: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub stream_type: Option<String>,
+    pub quality: Option<String>,
+    pub language: Option<String>,
+    pub softsub: Option<bool>,
+}
+
+#[uniffi::export]
+pub fn module_parse_manifest(json: String) -> Result<ModuleManifest, ModuleError> {
+    serde_json::from_str(&json).map_err(|e| ModuleError::BadManifest {
+        detail: e.to_string(),
+    })
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
+}
+
+/// Downloads a manifest or script.
+#[uniffi::export]
+pub fn module_download(url: String) -> Result<String, ModuleError> {
+    let network = |e: ureq::Error| ModuleError::Network {
+        detail: e.to_string(),
+    };
+    let mut response = agent().get(&url).call().map_err(network)?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(ModuleError::Network {
+            detail: format!("HTTP {status} for {url}"),
+        });
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(20 * 1024 * 1024)
+        .read_to_string()
+        .map_err(network)
+}
+
+// MARK: - Results
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SearchItem {
+    pub title: String,
+    pub image: String,
+    pub href: String,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct EpisodeLink {
+    pub number: f64,
+    pub href: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SubtitleTrack {
+    /// None when the module gave no name; the app shows its own localized label.
+    pub title: Option<String>,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct StreamResult {
+    /// None when the module gave no name; the app labels it ("Stream 2").
+    pub title: Option<String>,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub subtitle: Option<String>,
+    pub subtitle_headers: HashMap<String, String>,
+    pub subtitles: Vec<SubtitleTrack>,
+    pub details: Option<String>,
+}
+
+fn parse_array(json: &str, what: &str) -> Result<Vec<Map<String, Json>>, ModuleError> {
+    let value: Json = serde_json::from_str(json).map_err(|e| ModuleError::BadResult {
+        detail: format!("{what}: {e}"),
+    })?;
+    match value {
+        Json::Array(items) => Ok(items
+            .into_iter()
+            .filter_map(|i| {
+                if let Json::Object(o) = i {
+                    Some(o)
+                } else {
+                    None
+                }
+            })
+            .collect()),
+        _ => Err(ModuleError::BadResult {
+            detail: format!("{what}: not a list"),
+        }),
+    }
+}
+
+fn str_field<'a>(o: &'a Map<String, Json>, key: &str) -> Option<&'a str> {
+    o.get(key)?.as_str()
+}
+
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// A headers object, keeping only string values.
+fn headers(value: Option<&Json>) -> HashMap<String, String> {
+    value
+        .and_then(Json::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok()
+}
+
+fn parse_search(json: &str) -> Result<Vec<SearchItem>, ModuleError> {
+    Ok(parse_array(json, "search")?
+        .iter()
+        .filter_map(|o| {
+            Some(SearchItem {
+                title: str_field(o, "title")?.to_string(),
+                image: str_field(o, "image")?.to_string(),
+                href: str_field(o, "href")?.to_string(),
+            })
+        })
+        .collect())
+}
+
+fn parse_episodes(json: &str) -> Result<Vec<EpisodeLink>, ModuleError> {
+    Ok(parse_array(json, "episodes")?
+        .iter()
+        .filter_map(|o| {
+            Some(EpisodeLink {
+                number: o.get("number").and_then(Json::as_f64).unwrap_or(0.0),
+                href: str_field(o, "href")?.to_string(),
+                title: non_empty(str_field(o, "title")),
+            })
+        })
+        .collect())
+}
+
+fn parse_subtitles(value: Option<&Json>) -> Vec<SubtitleTrack> {
+    let mut seen = std::collections::HashSet::new();
+    value
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_object)
+        .filter_map(|o| {
+            let url = ["url", "file", "src"]
+                .iter()
+                .find_map(|k| str_field(o, k))
+                .filter(|u| is_url(u))?;
+            if !seen.insert(url.to_string()) {
+                return None;
+            }
+            let title = ["title", "label", "lang", "language", "name"]
+                .iter()
+                .find_map(|k| str_field(o, k));
+            Some(SubtitleTrack {
+                title: title.map(str::to_string),
+                url: url.to_string(),
+                headers: headers(o.get("headers")),
+            })
+        })
+        .collect()
+}
+
+/// A module's `extractStreamUrl` answer: a bare URL, or an object with `streams` (objects or
+/// strings) or `stream` (string or object), plus subtitles.
+fn parse_streams(answer: &str) -> Result<Vec<StreamResult>, ModuleError> {
+    let trimmed = answer.trim();
+    let plain = |url: &str, title: Option<&str>, headers: HashMap<String, String>| StreamResult {
+        title: title.map(str::to_string),
+        url: url.to_string(),
+        headers,
+        subtitle: None,
+        subtitle_headers: HashMap::new(),
+        subtitles: Vec::new(),
+        details: None,
+    };
+    if !trimmed.starts_with('{') && is_url(trimmed) {
+        return Ok(vec![plain(trimmed, None, HashMap::new())]);
+    }
+    let obj: Map<String, Json> =
+        serde_json::from_str(trimmed).map_err(|e| ModuleError::BadResult {
+            detail: format!("streams: {e}"),
+        })?;
+    let subtitle = non_empty(str_field(&obj, "subtitle").or(str_field(&obj, "subtitles")));
+    let subtitle_headers = headers(obj.get("subtitleHeaders"));
+    let subtitles = parse_subtitles(obj.get("allSubtitles"));
+
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    match (obj.get("streams"), obj.get("stream")) {
+        (Some(Json::Array(streams)), _) => {
+            for stream in streams {
+                let (url, title, hdrs, details) = match stream {
+                    Json::String(url) => (url.as_str(), None, HashMap::new(), None),
+                    Json::Object(o) => {
+                        let Some(url) = str_field(o, "streamUrl").or(str_field(o, "url")) else {
+                            continue;
+                        };
+                        (
+                            url,
+                            str_field(o, "title"),
+                            headers(o.get("headers")),
+                            non_empty(str_field(o, "details")),
+                        )
+                    }
+                    _ => continue,
+                };
+                if is_url(url) && seen.insert(url.to_string()) {
+                    results.push(StreamResult {
+                        details,
+                        ..plain(url, title, hdrs)
+                    });
+                }
+            }
+        }
+        (_, Some(Json::String(url))) if is_url(url) => {
+            results.push(plain(url, None, HashMap::new()))
+        }
+        (_, Some(Json::Object(o))) => {
+            if let Some(url) = str_field(o, "url").filter(|u| is_url(u)) {
+                results.push(plain(url, None, headers(o.get("headers"))));
+            }
+        }
+        _ => {}
+    }
+    for result in &mut results {
+        result.subtitle = subtitle.clone();
+        result.subtitle_headers = subtitle_headers.clone();
+        result.subtitles = subtitles.clone();
+    }
+    Ok(results)
+}
+
+// MARK: - The script's world
+
+/// The globals modules expect, as the Swift app gives them: fetchv2 and its fetch/soraFetch
+/// aliases, console, timers, Sora's checks and the HTML helpers. Native pieces are `__shirox*`.
+const PRELUDE: &str = r#"
+(function (g) {
+    function show(x) {
+        if (typeof x === 'string') return x;
+        try { return JSON.stringify(x); } catch (e) { return String(x); }
+    }
+    function line(args) { return Array.prototype.map.call(args, show).join(' '); }
+    g.console = {
+        log: function () { __shiroxLog('log', line(arguments)); },
+        debug: function () { __shiroxLog('log', line(arguments)); },
+        info: function () { __shiroxLog('log', line(arguments)); },
+        warn: function () { __shiroxLog('warn', line(arguments)); },
+        error: function () { __shiroxLog('error', line(arguments)); }
+    };
+
+    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var lookup = {};
+    for (var i = 0; i < alphabet.length; i++) lookup[alphabet.charAt(i)] = i;
+    function fromBase64(text) {
+        var clean = text.replace(/=+$/, '');
+        var out = new Uint8Array(Math.floor(clean.length * 3 / 4));
+        var bits = 0, value = 0, at = 0;
+        for (var i = 0; i < clean.length; i++) {
+            value = (value << 6) | lookup[clean.charAt(i)];
+            bits += 6;
+            if (bits >= 8) { bits -= 8; out[at++] = (value >> bits) & 0xff; }
+        }
+        return out;
+    }
+    function fromText(text) {
+        var out = [];
+        for (var i = 0; i < text.length; i++) {
+            var c = text.charCodeAt(i);
+            if (c >= 0xd800 && c < 0xdc00 && i + 1 < text.length) {
+                c = 0x10000 + ((c - 0xd800) << 10) + (text.charCodeAt(++i) - 0xdc00);
+            }
+            if (c < 0x80) out.push(c);
+            else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+            else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+            else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+        }
+        return new Uint8Array(out);
+    }
+    function response(r) {
+        function bytes() { return r.raw != null ? fromBase64(r.raw) : fromText(r.body); }
+        return {
+            status: r.status,
+            ok: r.status >= 200 && r.status < 300,
+            url: r.url,
+            headers: r.headers,
+            text: function () { return r.body; },
+            json: function () {
+                try { return JSON.parse(r.body); }
+                catch (e) { console.log('[fetchv2] json(): ' + e); return undefined; }
+            },
+            bytes: function () { return Promise.resolve(bytes()); },
+            arrayBuffer: function () { return Promise.resolve(bytes().buffer); }
+        };
+    }
+
+    g.fetchv2 = function (url, headers, method, body, extra) {
+        var h = headers || {}, m = method || 'GET', b = body || null;
+        if (typeof headers === 'boolean' || typeof headers === 'string') {
+            h = {};
+        } else if (typeof headers === 'object' && headers !== null && (headers.method || headers.headers || headers.body || headers.impersonate !== undefined || headers.engine !== undefined)) {
+            h = headers.headers || {};
+            m = headers.method || (typeof method === 'string' ? method : 'GET');
+            b = headers.body || (typeof body === 'string' ? body : null);
+        } else if (typeof method === 'boolean') {
+            m = 'GET';
+        } else if (typeof body === 'boolean') {
+            b = null;
+        }
+        if (typeof b === 'object' && b !== null) b = JSON.stringify(b);
+        return new Promise(function (resolve, reject) {
+            var r = JSON.parse(__shiroxFetch(String(url), JSON.stringify(h || {}), String(m), b == null ? null : String(b)));
+            if (r.error) reject(r.error); else resolve(response(r));
+        });
+    };
+    // Shirox's own soraFetch, not a module's global of that name: a module that defines its own
+    // soraFetch and falls back to fetch on failure would otherwise bounce between the two forever.
+    var shiroxFetchV2 = g.fetchv2;
+    function shiroxSoraFetch(url, options) {
+        var headers = {}, method = 'GET', body = null;
+        if (options && typeof options === 'object') {
+            headers = options.headers || {};
+            method = options.method || 'GET';
+            body = options.body || null;
+        }
+        return shiroxFetchV2(url, headers, method, body);
+    }
+    g.soraFetch = shiroxSoraFetch;
+    g.fetch = function (url, options) { return shiroxSoraFetch(url, options); };
+    g.networkFetch = g.networkFetchSimple = function () {
+        return Promise.reject('networkFetch (a hidden web view) is not available on this platform');
+    };
+
+    g.btoa = function (s) { return __shiroxBtoa(String(s)); };
+    g.atob = function (s) { return __shiroxAtob(String(s)); };
+
+    // A 16-character string with every letter of "cranci", which Sora's module check wants.
+    g._0xB4F2 = function () { return 'shirox-cranci-10'; };
+    g.sendLog = function (msg) { console.log('[Module] ' + msg); };
+
+    var timers = [], nextTimer = 1;
+    g.setTimeout = function (fn, ms) {
+        var id = nextTimer++;
+        timers.push({ id: id, due: Date.now() + (+ms || 0), fn: fn, args: Array.prototype.slice.call(arguments, 2) });
+        return id;
+    };
+    g.setInterval = function (fn, ms) {
+        var id = nextTimer++, every = Math.max(+ms || 0, 16);
+        timers.push({ id: id, due: Date.now() + every, fn: fn, args: [], every: every });
+        return id;
+    };
+    g.clearTimeout = g.clearInterval = function (id) {
+        timers = timers.filter(function (t) { return t.id !== id; });
+    };
+    // Runs the next due timer: -1 when none are left, else how many ms until one is due (0 = ran one).
+    g.__shiroxNextTimer = function () {
+        if (!timers.length) return -1;
+        timers.sort(function (a, b) { return a.due - b.due; });
+        var t = timers[0], wait = t.due - Date.now();
+        if (wait > 0) return wait;
+        timers.shift();
+        if (t.every) { t.due = Date.now() + t.every; timers.push(t); }
+        if (typeof t.fn === 'function') t.fn.apply(null, t.args);
+        return 0;
+    };
+
+    g.getElementsByTag = function (html, tag) {
+        var regex = new RegExp('<' + tag + '[^>]*>([\\s\\S]*?)</' + tag + '>', 'gi');
+        var matches = [], match;
+        while ((match = regex.exec(html)) !== null) { matches.push(match[0]); }
+        return matches;
+    };
+    g.getAttribute = function (element, attr) {
+        var match = element.match(new RegExp(attr + '=["\'](.+?)["\']'));
+        return match ? match[1] : '';
+    };
+    g.getInnerText = function (element) { return element.replace(/<[^>]*>/g, '').trim(); };
+    g.stripHtml = function (html) { return html.replace(/<[^>]*>/g, ''); };
+})(globalThis);
+"#;
+
+/// One HTTP request for a script, answered as JSON the prelude turns into a response object.
+fn fetch_for_script(
+    agent: &ureq::Agent,
+    url: &str,
+    headers_json: &str,
+    method: &str,
+    body: Option<String>,
+) -> String {
+    let fail = |detail: String| json!({ "error": detail }).to_string();
+    let headers: Map<String, Json> = serde_json::from_str(headers_json).unwrap_or_default();
+    let mut builder = ureq::http::Request::builder()
+        .method(method.to_uppercase().as_str())
+        .uri(url);
+    for (key, value) in &headers {
+        let value = match value {
+            Json::String(s) => s.clone(),
+            Json::Null => continue,
+            other => other.to_string(),
+        };
+        // Swift's modules pass "impersonate" in headers to pick a TLS fingerprint; not a real header.
+        if !key.eq_ignore_ascii_case("impersonate") {
+            builder = builder.header(key.as_str(), value);
+        }
+    }
+    let sent = match body {
+        Some(body) => builder
+            .body(body)
+            .map_err(|e| e.to_string())
+            .and_then(|r| agent.run(r).map_err(|e| e.to_string())),
+        None => builder
+            .body(())
+            .map_err(|e| e.to_string())
+            .and_then(|r| agent.run(r).map_err(|e| e.to_string())),
+    };
+    let mut response = match sent {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let status = response.status().as_u16();
+    let final_url = ureq::ResponseExt::get_uri(&response).to_string();
+    let mut response_headers = Map::new();
+    for (name, value) in response.headers() {
+        if let Ok(v) = value.to_str() {
+            response_headers.insert(name.to_string(), Json::String(v.to_string()));
+        }
+    }
+    let bytes = match response
+        .body_mut()
+        .with_config()
+        .limit(50 * 1024 * 1024)
+        .read_to_vec()
+    {
+        Ok(b) => b,
+        Err(e) => return fail(e.to_string()),
+    };
+    // Binary bodies also travel as base64, so bytes()/arrayBuffer() get them unchanged.
+    let (body, raw) = match String::from_utf8(bytes) {
+        Ok(text) => (text, Json::Null),
+        Err(e) => {
+            let bytes = e.into_bytes();
+            (
+                String::from_utf8_lossy(&bytes).into_owned(),
+                Json::String(BASE64.encode(&bytes)),
+            )
+        }
+    };
+    json!({ "status": status, "url": final_url, "headers": response_headers, "body": body, "raw": raw }).to_string()
+}
+
+fn install_natives(ctx: &Ctx<'_>, logs: Arc<Mutex<VecDeque<String>>>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    let agent = agent();
+    globals.set(
+        "__shiroxFetch",
+        Function::new(
+            ctx.clone(),
+            move |url: String, headers: String, method: String, body: Option<String>| {
+                fetch_for_script(&agent, &url, &headers, &method, body)
+            },
+        )?,
+    )?;
+    globals.set(
+        "__shiroxLog",
+        Function::new(ctx.clone(), move |level: String, message: String| {
+            let mut logs = logs.lock().unwrap_or_else(|e| e.into_inner());
+            if logs.len() >= MAX_LOG_LINES {
+                logs.pop_front();
+            }
+            logs.push_back(format!("[{level}] {message}"));
+        })?,
+    )?;
+    // Like the Swift app: btoa encodes the string's UTF-8, atob decodes to UTF-8 text.
+    globals.set(
+        "__shiroxBtoa",
+        Function::new(ctx.clone(), |s: String| BASE64.encode(s.as_bytes()))?,
+    )?;
+    globals.set(
+        "__shiroxAtob",
+        Function::new(ctx.clone(), |s: String| {
+            BASE64
+                .decode(s.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default()
+        })?,
+    )?;
+    Ok(())
+}
+
+fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::Error) -> String {
+    if let rquickjs::Error::Exception = error {
+        let thrown = ctx.catch();
+        if let Some(e) = thrown.as_exception() {
+            let stack = e.stack().map(|s| format!("\n{s}")).unwrap_or_default();
+            return format!("{}{stack}", e.message().unwrap_or_default());
+        }
+        return value_text(ctx, thrown).unwrap_or_else(|| "unknown script error".into());
+    }
+    error.to_string()
+}
+
+/// A script value as the text the app parses: strings as they are, anything else as JSON.
+fn value_text<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<String> {
+    if let Some(s) = value.as_string() {
+        return s.to_string().ok();
+    }
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    ctx.json_stringify(value)
+        .ok()
+        .flatten()
+        .and_then(|s| s.to_string().ok())
+}
+
+fn settled<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Result<String, ModuleError> {
+    match promise.result::<Value>() {
+        Some(Ok(value)) => Ok(value_text(ctx, value).unwrap_or_default()),
+        Some(Err(e)) => Err(ModuleError::Script {
+            detail: exception_text(ctx, e),
+        }),
+        None => Err(ModuleError::Script {
+            detail: "promise still pending".into(),
+        }),
+    }
+}
+
+/// Runs the script's queued jobs and due timers until `promise` settles.
+fn drive<'js>(
+    ctx: &Ctx<'js>,
+    promise: &Promise<'js>,
+    function: &str,
+) -> Result<String, ModuleError> {
+    let script = |detail: String| ModuleError::Script { detail };
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    let next_timer: Function = ctx
+        .globals()
+        .get("__shiroxNextTimer")
+        .map_err(|e| script(e.to_string()))?;
+    loop {
+        // A job that throws is a rejected promise somewhere; the module's own promise reports it.
+        while ctx.drain_jobs().is_err() {}
+        if promise.state() != PromiseState::Pending {
+            return settled(ctx, promise);
+        }
+        if Instant::now() >= deadline {
+            return Err(ModuleError::TimedOut);
+        }
+        let wait: f64 = next_timer
+            .call(())
+            .map_err(|e| script(exception_text(ctx, e)))?;
+        if wait < 0.0 {
+            return Err(script(format!(
+                "{function} never finished: its promise can't settle"
+            )));
+        }
+        if wait > 0.0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(Duration::from_secs_f64(wait / 1000.0).min(left));
+        }
+    }
+}
+
+// MARK: - Runner
+
+/// One loaded module script in its own JavaScript runtime, with its own cookies.
+#[derive(uniffi::Object)]
+pub struct ModuleRunner {
+    // Kept alive for the context, which runs on it.
+    _runtime: Runtime,
+    context: Context,
+    logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl ModuleRunner {
+    /// Calls a module function and waits for its answer. The context lock makes calls take turns.
+    fn call(&self, function: &str, argument: &str) -> Result<String, ModuleError> {
+        self.context.with(|ctx| {
+            let f: Value = ctx
+                .globals()
+                .get(function)
+                .map_err(|e| ModuleError::Script {
+                    detail: e.to_string(),
+                })?;
+            let Some(f) = f.as_function() else {
+                return Err(ModuleError::MissingFunction {
+                    name: function.to_string(),
+                });
+            };
+            let value: Value = f.call((argument,)).map_err(|e| ModuleError::Script {
+                detail: exception_text(&ctx, e),
+            })?;
+            match value.as_promise() {
+                Some(promise) => drive(&ctx, promise, function),
+                // A synchronous module function returns its answer directly.
+                None => Ok(value_text(&ctx, value).unwrap_or_default()),
+            }
+        })
+    }
+}
+
+#[uniffi::export]
+impl ModuleRunner {
+    /// Loads a module's script. A script that throws while loading still loads, as in the Swift
+    /// app: its functions may work anyway, and the error is in `take_logs()`.
+    #[uniffi::constructor]
+    pub fn new(script: String) -> Result<Self, ModuleError> {
+        let setup = |e: rquickjs::Error| ModuleError::Script {
+            detail: e.to_string(),
+        };
+        let runtime = Runtime::new().map_err(setup)?;
+        runtime.set_memory_limit(256 * 1024 * 1024);
+        runtime.set_max_stack_size(1024 * 1024);
+        let context = Context::full(&runtime).map_err(setup)?;
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        context.with(|ctx| {
+            install_natives(&ctx, logs.clone()).map_err(setup)?;
+            ctx.eval::<(), _>(PRELUDE)
+                .map_err(|e| ModuleError::Script {
+                    detail: exception_text(&ctx, e),
+                })?;
+            if let Err(e) = ctx.eval::<(), _>(script) {
+                let detail = exception_text(&ctx, e);
+                logs.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(format!("[error] script load: {detail}"));
+            }
+            Ok::<_, ModuleError>(())
+        })?;
+        Ok(ModuleRunner {
+            _runtime: runtime,
+            context,
+            logs,
+        })
+    }
+
+    pub fn search(&self, keyword: String) -> Result<Vec<SearchItem>, ModuleError> {
+        parse_search(&self.call("searchResults", &keyword)?)
+    }
+
+    pub fn episodes(&self, url: String) -> Result<Vec<EpisodeLink>, ModuleError> {
+        parse_episodes(&self.call("extractEpisodes", &url)?)
+    }
+
+    pub fn streams(&self, episode_url: String) -> Result<Vec<StreamResult>, ModuleError> {
+        parse_streams(&self.call("extractStreamUrl", &episode_url)?)
+    }
+
+    /// The script's console output since the last call, oldest first.
+    pub fn take_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runner(script: &str) -> ModuleRunner {
+        ModuleRunner::new(script.into()).unwrap()
+    }
+
+    #[test]
+    fn manifest_accepts_both_spellings() {
+        let m = module_parse_manifest(
+            r#"{"sourceName":"A","version":"1.0","scriptUrl":"https://x/a.js","type":"anime","baseUrl":"https://x/","softsub":true}"#.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            (m.source_name.as_str(), m.script_url.as_str(), m.softsub),
+            ("A", "https://x/a.js", Some(true))
+        );
+        let luna = module_parse_manifest(
+            r#"{"sourceName":"L","version":"2","scriptURL":"https://x/l.js","iconURL":"https://x/i.png","type":"manga"}"#.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                luna.script_url.as_str(),
+                luna.icon_url.as_deref(),
+                luna.base_url
+            ),
+            ("https://x/l.js", Some("https://x/i.png"), None)
+        );
+        assert!(matches!(
+            module_parse_manifest("{}".into()),
+            Err(ModuleError::BadManifest { .. })
+        ));
+    }
+
+    #[test]
+    fn async_functions_settle_through_await_and_timers() {
+        let r = runner(
+            "function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+             async function searchResults(k) {
+                 await wait(20);
+                 await Promise.resolve();
+                 return JSON.stringify([{ title: k.toUpperCase(), image: 'i', href: '/a' }, { title: 'no href' }]);
+             }",
+        );
+        assert_eq!(
+            r.search("frieren".into()).unwrap(),
+            vec![SearchItem {
+                title: "FRIEREN".into(),
+                image: "i".into(),
+                href: "/a".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn sync_functions_and_object_answers_work() {
+        let r = runner(
+            "function extractEpisodes(u) { return [{ number: 1, href: u + '/1' }, { number: '2', href: u + '/2', title: 'Two' }]; }",
+        );
+        let eps = r.episodes("https://s/show".into()).unwrap();
+        assert_eq!(
+            eps[0],
+            EpisodeLink {
+                number: 1.0,
+                href: "https://s/show/1".into(),
+                title: None
+            }
+        );
+        assert_eq!(
+            (eps[1].number, eps[1].title.as_deref()),
+            (0.0, Some("Two")),
+            "a non-number number is 0, like Swift"
+        );
+    }
+
+    #[test]
+    fn errors_and_missing_functions_are_reported() {
+        let r = runner(
+            "async function searchResults(k) { throw new Error('site changed'); } console.log('loaded', {a: 1});",
+        );
+        match r.search("x".into()) {
+            Err(ModuleError::Script { detail }) => {
+                assert!(detail.contains("site changed"), "{detail}")
+            }
+            other => panic!("expected a script error, got {other:?}"),
+        }
+        assert_eq!(
+            r.streams("u".into()),
+            Err(ModuleError::MissingFunction {
+                name: "extractStreamUrl".into()
+            })
+        );
+        assert_eq!(r.take_logs(), vec!["[log] loaded {\"a\":1}"]);
+        assert!(r.take_logs().is_empty(), "logs are taken once");
+    }
+
+    #[test]
+    fn a_promise_that_never_settles_fails_instead_of_hanging() {
+        let r = runner("function searchResults() { return new Promise(function () {}); }");
+        assert!(matches!(
+            r.search("x".into()),
+            Err(ModuleError::Script { .. })
+        ));
+    }
+
+    #[test]
+    fn a_broken_script_still_loads() {
+        let r = runner("function extractEpisodes() { return '[]'; }\nthis is not javascript");
+        assert!(r.take_logs()[0].starts_with("[error] script load"));
+    }
+
+    #[test]
+    fn prelude_helpers_match_the_swift_app() {
+        let r = runner(
+            "function searchResults() {
+                return JSON.stringify([{ title: [btoa('hé'), atob(btoa('hé')), _0xB4F2().length, typeof soraFetch, typeof fetch,
+                    getAttribute('<a href=\"/x\">', 'href'), getInnerText('<b> hi </b>')].join('|'), image: '', href: '' }]);
+             }",
+        );
+        assert_eq!(
+            r.search(String::new()).unwrap()[0].title,
+            "aMOp|hé|16|function|function|/x|hi"
+        );
+    }
+
+    #[test]
+    fn stream_answers_in_every_shape() {
+        assert_eq!(
+            parse_streams(" https://cdn/x.m3u8 ").unwrap()[0].url,
+            "https://cdn/x.m3u8"
+        );
+        let s = parse_streams(
+            r#"{"streams":[{"title":"HD","streamUrl":"https://a/1.m3u8","headers":{"Referer":"https://a/","n":1}},
+                {"url":"https://a/1.m3u8"},"https://a/2.m3u8","not a url"],
+                "subtitles":"https://a/en.vtt","allSubtitles":[{"label":"English","file":"https://a/en.vtt"},{"src":"https://a/en.vtt"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.len(), 2, "duplicates and non-URLs dropped");
+        assert_eq!(s[0].title.as_deref(), Some("HD"));
+        assert_eq!(
+            s[0].headers,
+            HashMap::from([("Referer".to_string(), "https://a/".to_string())])
+        );
+        assert_eq!(s[1].subtitle.as_deref(), Some("https://a/en.vtt"));
+        assert_eq!(s[1].subtitles.len(), 1);
+        assert_eq!(s[1].subtitles[0].title.as_deref(), Some("English"));
+        let single = parse_streams(
+            r#"{"stream":{"url":"https://b/s.mp4","headers":{"Origin":"https://b"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(single[0].headers["Origin"], "https://b");
+        assert!(
+            parse_streams(r#"{"stream":null,"subtitles":null}"#)
+                .unwrap()
+                .is_empty(),
+            "AniZone's answer when it finds nothing"
+        );
+        assert!(parse_streams("garbage").is_err());
+    }
+
+    /// Search, episodes and streams with real modules against their live sites (from the copies in
+    /// ../movie-tv-anime-modules): `cargo test live_flow -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_flow() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../movie-tv-anime-modules/modules"
+        );
+        let jobs: Vec<_> = ["animex", "anikuro", "allmanga", "anikoto", "anify"]
+            .map(|name| {
+                std::thread::spawn(move || {
+                    let r = ModuleRunner::new(
+                        std::fs::read_to_string(format!("{dir}/{name}/{name}.js")).unwrap(),
+                    )
+                    .unwrap();
+                    let outcome = (|| {
+                        let show = r
+                            .search("Naruto".into())?
+                            .into_iter()
+                            .find(|s| !s.href.is_empty())
+                            .ok_or(ModuleError::TimedOut)?;
+                        let episodes = r.episodes(show.href.clone())?;
+                        let first = episodes.first().ok_or(ModuleError::BadResult {
+                            detail: "no episodes".into(),
+                        })?;
+                        r.take_logs();
+                        let streams = r.streams(first.href.clone())?;
+                        let logs = if streams.is_empty() {
+                            r.take_logs().join(" | ")
+                        } else {
+                            String::new()
+                        };
+                        Ok::<_, ModuleError>(format!(
+                            "{} eps ({}), {} streams, first {:?} {logs}",
+                            episodes.len(),
+                            first.href,
+                            streams.len(),
+                            streams.first().map(|s| (&s.url, &s.headers))
+                        ))
+                    })();
+                    format!(
+                        "FLOW {name}: {}",
+                        outcome.unwrap_or_else(|e| format!("ERROR {e}"))
+                    )
+                })
+            })
+            .into();
+        for job in jobs {
+            println!("{}", job.join().unwrap());
+        }
+    }
+
+    /// Searches with every local module and prints what each finds, to see which work on QuickJS:
+    /// `cargo test survey -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn survey_local_modules() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../movie-tv-anime-modules/modules"
+        );
+        let mut jobs = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            for file in std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let path = file.path();
+                let Some(manifest) = std::fs::read_to_string(&path)
+                    .ok()
+                    .filter(|_| path.extension().is_some_and(|e| e == "json"))
+                    .and_then(|j| module_parse_manifest(j).ok())
+                else {
+                    continue;
+                };
+                if manifest.media_type != "anime" {
+                    continue;
+                }
+                let script = path.with_extension("js");
+                jobs.push(std::thread::spawn(move || {
+                    let name = path.file_stem().unwrap().to_string_lossy().to_string();
+                    let Ok(source) = std::fs::read_to_string(&script) else {
+                        return format!("{name}: no script");
+                    };
+                    let runner = match ModuleRunner::new(source) {
+                        Ok(r) => r,
+                        Err(e) => return format!("{name}: {e}"),
+                    };
+                    match runner.search("Naruto".into()) {
+                        Ok(items) => {
+                            let real: Vec<_> = items
+                                .iter()
+                                .filter(|i| !i.href.is_empty() && i.title != "Error")
+                                .collect();
+                            let first = real
+                                .first()
+                                .map(|i| format!("{} -> {}", i.title, i.href))
+                                .unwrap_or_default();
+                            format!("{name}: {} results {first}", real.len())
+                        }
+                        Err(e) => format!(
+                            "{name}: ERROR {}",
+                            e.to_string().lines().next().unwrap_or_default()
+                        ),
+                    }
+                }));
+            }
+        }
+        for job in jobs {
+            println!("SURVEY {}", job.join().unwrap());
+        }
+    }
+}
