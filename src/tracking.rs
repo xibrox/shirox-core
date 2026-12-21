@@ -307,6 +307,22 @@ pub fn anilist_token_from_callback(url: String) -> Option<String> {
         .map(str::to_owned)
 }
 
+impl AniListClient {
+    fn list(&self, token: String, media_type: &str) -> Result<Vec<ListEntry>, AniListError> {
+        // By id rather than the name kept at sign-in, which the user can change.
+        let user = self.viewer(token.clone())?.id;
+        let body = self.post_as(
+            Some(&token),
+            "query ($user: Int, $type: MediaType) { MediaListCollection(userId: $user, type: $type) { lists { entries {
+               status progress updatedAt
+               media { id title { romaji english native } coverImage { large extraLarge } episodes chapters status }
+             } } } }",
+            json!({ "user": user, "type": media_type }),
+        )?;
+        parse_list(&body)
+    }
+}
+
 #[uniffi::export]
 impl AniListClient {
     /// The user a token signs in as.
@@ -328,17 +344,12 @@ impl AniListClient {
 
     /// The signed-in user's anime list.
     pub fn anime_list(&self, token: String) -> Result<Vec<ListEntry>, AniListError> {
-        // By id rather than the name kept at sign-in, which the user can change.
-        let user = self.viewer(token.clone())?.id;
-        let body = self.post_as(
-            Some(&token),
-            "query ($user: Int) { MediaListCollection(userId: $user, type: ANIME) { lists { entries {
-               status progress updatedAt
-               media { id title { romaji english native } coverImage { large extraLarge } episodes status }
-             } } } }",
-            json!({ "user": user }),
-        )?;
-        parse_list(&body)
+        self.list(token, "ANIME")
+    }
+
+    /// The signed-in user's manga list.
+    pub fn manga_list(&self, token: String) -> Result<Vec<ListEntry>, AniListError> {
+        self.list(token, "MANGA")
     }
 
     /// Where a show is on the signed-in user's list.

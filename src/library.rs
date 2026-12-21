@@ -287,6 +287,17 @@ impl WatchLibrary {
             .cloned()
     }
 
+    /// Where an AniList manga is read: every module's manga linked to it, the newest link first.
+    pub fn links_to_manga(&self, anilist_id: i64) -> Vec<MangaLink> {
+        self.state()
+            .links
+            .iter()
+            .rev()
+            .filter(|l| l.anilist_id == Some(anilist_id))
+            .cloned()
+            .collect()
+    }
+
     pub fn set_manga_link(&self, link: MangaLink) -> Result<(), LibraryError> {
         let mut state = self.state();
         state
@@ -460,7 +471,18 @@ mod tests {
             title: "T".into(),
         };
         lib.set_manga_link(link(Some(7))).unwrap();
+        lib.set_manga_link(MangaLink {
+            module_id: "n".into(),
+            ..link(Some(7))
+        })
+        .unwrap();
+        let modules = |id| -> Vec<String> {
+            let links = lib.links_to_manga(id);
+            links.into_iter().map(|l| l.module_id).collect()
+        };
+        assert_eq!(modules(7), ["n", "m"]);
         lib.set_manga_link(link(None)).unwrap();
+        assert_eq!(modules(7), ["n"]);
         assert_eq!(lib.manga_link("m".into(), "a".into()), Some(link(None)));
         assert_eq!(lib.manga_link("m".into(), "b".into()), None);
         lib.remove_reading("m".into(), "a".into()).unwrap();
