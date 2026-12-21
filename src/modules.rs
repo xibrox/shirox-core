@@ -228,6 +228,138 @@ fn parse_subtitles(value: Option<&Json>) -> Vec<SubtitleTrack> {
         .collect()
 }
 
+// MARK: - Manga
+
+/// One readable chapter.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MangaChapter {
+    pub href: String,
+    /// None for a special the module gave no number.
+    pub number: Option<f64>,
+    pub label: String,
+    /// The chapter's name; some modules put it in the scanlation group.
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MangaDetails {
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+/// A page's picture and the headers its server expects.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MangaPage {
+    pub url: String,
+    pub headers: HashMap<String, String>,
+}
+
+fn parse_manga_search(json: &str) -> Result<Vec<SearchItem>, ModuleError> {
+    Ok(parse_array(json, "search")?
+        .iter()
+        .filter_map(|o| {
+            Some(SearchItem {
+                title: str_field(o, "title")?.to_string(),
+                image: str_field(o, "imageURL")
+                    .or(str_field(o, "image"))
+                    .unwrap_or_default()
+                    .to_string(),
+                href: non_empty(str_field(o, "id").or(str_field(o, "href")))?,
+            })
+        })
+        .collect())
+}
+
+fn parse_manga_details(json: &str) -> MangaDetails {
+    let value: Json = serde_json::from_str(json).unwrap_or_default();
+    MangaDetails {
+        description: value["description"].as_str().unwrap_or_default().into(),
+        tags: value["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect(),
+    }
+}
+
+/// `{ "<lang>": [ [label, [{id, title?, chapter, scanlation_group}, ...]], ... ] }`. English when
+/// there is one, the first version of each chapter, and oldest first whatever order the module
+/// uses, so "next" is always the following one. Unnumbered specials keep their order at the end.
+fn parse_chapters(json: &str) -> Result<Vec<MangaChapter>, ModuleError> {
+    let value: Json = serde_json::from_str(json).map_err(|e| ModuleError::BadResult {
+        detail: format!("chapters: {e}"),
+    })?;
+    let Some(languages) = value.as_object() else {
+        return Ok(Vec::new());
+    };
+    let entries = languages
+        .get("en")
+        .or_else(|| languages.iter().min_by_key(|(k, _)| *k).map(|(_, v)| v))
+        .and_then(Json::as_array);
+    let mut chapters: Vec<_> = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let first = entry.get(1)?.get(0)?.as_object()?;
+            let label = match entry.get(0)? {
+                Json::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            Some(MangaChapter {
+                href: non_empty(str_field(first, "id"))?,
+                number: first
+                    .get("chapter")
+                    .and_then(Json::as_f64)
+                    .or_else(|| label.parse().ok())
+                    .filter(|n: &f64| n.is_finite()),
+                title: non_empty(str_field(first, "title"))
+                    .or(non_empty(str_field(first, "scanlation_group"))),
+                label,
+            })
+        })
+        .collect();
+    chapters.sort_by(|a, b| match (a.number, b.number) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    });
+    Ok(chapters)
+}
+
+/// Pages are addresses, or `{url, headers}`. Picture servers often check that the request comes
+/// from the site itself, so its address goes along as the Referer unless the module says otherwise.
+fn parse_pages(json: &str, manga_url: &str) -> Result<Vec<MangaPage>, ModuleError> {
+    let value: Json = serde_json::from_str(json).map_err(|e| ModuleError::BadResult {
+        detail: format!("pages: {e}"),
+    })?;
+    let site = url::Url::parse(manga_url)
+        .ok()
+        .filter(|u| u.has_host())
+        .map(|u| format!("{}/", u.origin().ascii_serialization()));
+    let page = |item: &Json| {
+        let url = non_empty(item.as_str().or(item["url"].as_str()))?;
+        let mut headers = headers(item.get("headers"));
+        let defaults = [
+            ("Referer", site.as_deref()),
+            ("User-Agent", Some(USER_AGENT)),
+        ];
+        for (name, value) in defaults {
+            if let Some(value) = value
+                && !headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+            {
+                headers.insert(name.into(), value.into());
+            }
+        }
+        Some(MangaPage { url, headers })
+    };
+    match value {
+        Json::Array(items) => Ok(items.iter().filter_map(page).collect()),
+        _ => Err(ModuleError::BadResult {
+            detail: "pages: not a list".into(),
+        }),
+    }
+}
+
 /// A module's `extractStreamUrl` answer: a bare URL, or an object with `streams` (objects or
 /// strings) or `stream` (string or object), plus subtitles.
 fn parse_streams(answer: &str) -> Result<Vec<StreamResult>, ModuleError> {
@@ -934,6 +1066,27 @@ impl ModuleRunner {
         parse_streams(&self.call("extractStreamUrl", &episode_url)?)
     }
 
+    pub fn manga_search(&self, keyword: String) -> Result<Vec<SearchItem>, ModuleError> {
+        parse_manga_search(&self.call("searchResults", &keyword)?)
+    }
+
+    pub fn manga_details(&self, url: String) -> Result<MangaDetails, ModuleError> {
+        Ok(parse_manga_details(&self.call("extractDetails", &url)?))
+    }
+
+    /// A manga's chapters, oldest first.
+    pub fn chapters(&self, url: String) -> Result<Vec<MangaChapter>, ModuleError> {
+        parse_chapters(&self.call("extractChapters", &url)?)
+    }
+
+    pub fn pages(
+        &self,
+        chapter_url: String,
+        manga_url: String,
+    ) -> Result<Vec<MangaPage>, ModuleError> {
+        parse_pages(&self.call("extractImages", &chapter_url)?, &manga_url)
+    }
+
     /// The address a request since the last call stopped at because its site wants a Cloudflare
     /// check. Once the user passes it, `module_set_clearance` lets the module through.
     pub fn take_wall(&self) -> Option<String> {
@@ -1243,6 +1396,45 @@ mod tests {
             "AniZone's answer when it finds nothing"
         );
         assert!(parse_streams("garbage").is_err());
+    }
+
+    #[test]
+    fn manga_answers_in_every_shape() {
+        let r = runner(
+            "function searchResults(k) { return [{ id: '/m', title: k, imageURL: 'i' }, { href: '/n', title: 'N' }, { id: '', title: 'none' }]; }
+             function extractDetails(u) { return { description: 'D', tags: ['a', 1] }; }
+             function extractChapters(u) { return { fr: [], en: [
+                 ['Extra', [{ id: '/x', chapter: NaN }]],
+                 ['NaN', [{ id: '/y', chapter: NaN, scanlation_group: 'Named' }]],
+                 ['10', [{ id: '/10', chapter: 10, title: 'Ten' }, { id: '/10b', chapter: 10 }]],
+                 ['2.5', [{ id: '/2', title: '' }]],
+                 [0, [{ id: '/0', chapter: 0 }]],
+                 ['3', []]] }; }
+             function extractImages(u) { return ['https://cdn/1.jpg', '', { url: 'https://cdn/2.jpg', headers: { referer: 'https://own/' } }]; }",
+        );
+        let found = r.manga_search("K".into()).unwrap();
+        assert_eq!(
+            found.iter().map(|i| i.href.as_str()).collect::<Vec<_>>(),
+            ["/m", "/n"]
+        );
+        assert_eq!(found[0].image, "i");
+        let details = r.manga_details("/m".into()).unwrap();
+        assert_eq!((details.description.as_str(), details.tags.len()), ("D", 1));
+        let chapters = r.chapters("/m".into()).unwrap();
+        assert_eq!(
+            chapters.iter().map(|c| c.href.as_str()).collect::<Vec<_>>(),
+            ["/0", "/2", "/10", "/x", "/y"],
+            "oldest first, specials after"
+        );
+        assert_eq!(chapters[1].number, Some(2.5));
+        assert_eq!(chapters[4].title.as_deref(), Some("Named"));
+        let pages = r
+            .pages("/0".into(), "https://site.test/m/1".into())
+            .unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].headers["Referer"], "https://site.test/");
+        assert_eq!(pages[1].headers["referer"], "https://own/");
+        assert!(!pages[1].headers.contains_key("Referer"));
     }
 
     /// Search, episodes and streams with real modules against their live sites (from the copies in

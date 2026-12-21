@@ -43,11 +43,35 @@ pub struct WatchProgress {
     pub updated_at: i64,
 }
 
+/// Where a manga was left; one per manga.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct ReadingProgress {
+    pub module_id: String,
+    pub manga_href: String,
+    pub title: String,
+    pub image_url: Option<String>,
+    pub chapter_href: String,
+    pub chapter_name: String,
+    /// The page at the top of the screen, from 0, and how far into it (0 to 1): a webtoon's pages
+    /// are many screens tall.
+    pub page: i32,
+    pub page_fraction: f64,
+    pub total_pages: i32,
+    /// Unix seconds; set when saved.
+    pub updated_at: i64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     items: Vec<WatchProgress>,
     /// "show_key#episode" for every finished episode.
     watched: BTreeSet<String>,
+    // Files from before manga have neither.
+    #[serde(default)]
+    reading: Vec<ReadingProgress>,
+    /// (module, manga, chapter) for every chapter read to its end.
+    #[serde(default)]
+    read: BTreeSet<(String, String, String)>,
 }
 
 /// The key progress is stored under: the AniList id when known, else the module's page.
@@ -203,6 +227,58 @@ impl WatchLibrary {
         state.items.retain(|i| i.show_key != show_key);
         self.persist(&state)
     }
+
+    /// Records where a manga was left, and its chapter as read when `finished`.
+    pub fn save_reading(&self, item: ReadingProgress, finished: bool) -> Result<(), LibraryError> {
+        let mut state = self.state();
+        state
+            .reading
+            .retain(|i| (&i.module_id, &i.manga_href) != (&item.module_id, &item.manga_href));
+        if finished {
+            state.read.insert((
+                item.module_id.clone(),
+                item.manga_href.clone(),
+                item.chapter_href.clone(),
+            ));
+        }
+        state.reading.insert(
+            0,
+            ReadingProgress {
+                updated_at: now(),
+                ..item
+            },
+        );
+        state.reading.truncate(MAX_ITEMS);
+        self.persist(&state)
+    }
+
+    /// Continue Reading, most recent first.
+    pub fn continue_reading(&self) -> Vec<ReadingProgress> {
+        self.state().reading.clone()
+    }
+
+    /// The chapters of a manga read to their end, by href.
+    pub fn read_chapters(&self, module_id: String, manga_href: String) -> Vec<String> {
+        self.state()
+            .read
+            .iter()
+            .filter(|(module, manga, _)| (module, manga) == (&module_id, &manga_href))
+            .map(|(_, _, chapter)| chapter.clone())
+            .collect()
+    }
+
+    /// Takes a manga off Continue Reading. Its read chapters stay read.
+    pub fn remove_reading(
+        &self,
+        module_id: String,
+        manga_href: String,
+    ) -> Result<(), LibraryError> {
+        let mut state = self.state();
+        state
+            .reading
+            .retain(|i| (&i.module_id, &i.manga_href) != (&module_id, &manga_href));
+        self.persist(&state)
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +394,39 @@ mod tests {
             PathBuf::from(&path).with_extension("bad").exists(),
             "the unreadable file is kept"
         );
+    }
+
+    #[test]
+    fn reading_keeps_one_place_per_manga_beside_older_progress() {
+        let path = temp_path("reading");
+        // As saved before manga existed.
+        std::fs::write(&path, r#"{"items":[],"watched":["anilist:1#1"]}"#).unwrap();
+        let place = |manga: &str, chapter: &str, page| ReadingProgress {
+            module_id: "m".into(),
+            manga_href: manga.into(),
+            title: "T".into(),
+            image_url: None,
+            chapter_href: chapter.into(),
+            chapter_name: "C".into(),
+            page,
+            page_fraction: 0.5,
+            total_pages: 9,
+            updated_at: 0,
+        };
+        let lib = WatchLibrary::new(path.clone());
+        lib.save_reading(place("a", "1", 8), true).unwrap();
+        lib.save_reading(place("b", "1", 2), false).unwrap();
+        lib.save_reading(place("a", "2", 1), false).unwrap();
+        let lib = WatchLibrary::new(path);
+        assert!(lib.is_watched("anilist:1".into(), 1), "kept");
+        let cards = lib.continue_reading();
+        assert_eq!(cards.len(), 2);
+        assert_eq!((cards[0].chapter_href.as_str(), cards[0].page), ("2", 1));
+        assert_eq!(lib.read_chapters("m".into(), "a".into()), ["1"]);
+        assert!(lib.read_chapters("m".into(), "b".into()).is_empty());
+        lib.remove_reading("m".into(), "a".into()).unwrap();
+        assert_eq!(lib.continue_reading().len(), 1);
+        assert_eq!(lib.read_chapters("m".into(), "a".into()), ["1"]);
     }
 
     #[test]
