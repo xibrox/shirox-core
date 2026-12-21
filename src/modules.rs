@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -513,43 +513,139 @@ const PRELUDE: &str = r#"
 })(globalThis);
 "#;
 
-/// One HTTP request for a script, answered as JSON the prelude turns into a response object.
-fn fetch_for_script(
+/// What a browser page earned by passing a site's Cloudflare check. Cloudflare ties the pass to the
+/// User-Agent, so both are sent together.
+#[derive(Clone)]
+struct Clearance {
+    cookies: String,
+    user_agent: String,
+}
+
+// shortcut: kept in memory, so a site asks again after a restart; save it if that gets tiresome.
+static CLEARANCES: LazyLock<Mutex<HashMap<String, Clearance>>> = LazyLock::new(Mutex::default);
+
+fn clearances() -> std::sync::MutexGuard<'static, HashMap<String, Clearance>> {
+    CLEARANCES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Uses a check the user passed in a browser page for every module request to `host`.
+#[uniffi::export]
+pub fn module_set_clearance(host: String, cookies: String, user_agent: String) {
+    clearances().insert(
+        host.to_lowercase(),
+        Clearance {
+            cookies,
+            user_agent,
+        },
+    );
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_lowercase))
+        .unwrap_or_default()
+}
+
+/// Sends one request, as the browser that passed the site's check if there is a `clearance`.
+fn send(
     agent: &ureq::Agent,
     url: &str,
-    headers_json: &str,
+    headers: &Map<String, Json>,
     method: &str,
-    body: Option<String>,
-) -> String {
-    let fail = |detail: String| json!({ "error": detail }).to_string();
-    let headers: Map<String, Json> = serde_json::from_str(headers_json).unwrap_or_default();
+    body: Option<&str>,
+    clearance: Option<&Clearance>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut builder = ureq::http::Request::builder()
         .method(method.to_uppercase().as_str())
         .uri(url);
-    for (key, value) in &headers {
+    let mut cookies = clearance.map(|c| c.cookies.clone()).unwrap_or_default();
+    for (key, value) in headers {
         let value = match value {
             Json::String(s) => s.clone(),
             Json::Null => continue,
             other => other.to_string(),
         };
         // Swift's modules pass "impersonate" in headers to pick a TLS fingerprint; not a real header.
-        if !key.eq_ignore_ascii_case("impersonate") {
-            builder = builder.header(key.as_str(), value);
+        if key.eq_ignore_ascii_case("impersonate") {
+            continue;
+        }
+        if clearance.is_some() && key.eq_ignore_ascii_case("user-agent") {
+            continue;
+        }
+        if clearance.is_some() && key.eq_ignore_ascii_case("cookie") {
+            if !value.is_empty() {
+                cookies = [value, cookies].join("; ");
+            }
+            continue;
+        }
+        builder = builder.header(key.as_str(), value);
+    }
+    if let Some(clearance) = clearance {
+        builder = builder.header("User-Agent", &clearance.user_agent);
+        if !cookies.is_empty() {
+            builder = builder.header("Cookie", cookies);
         }
     }
-    let sent = match body {
+    match body {
         Some(body) => builder
-            .body(body)
+            .body(body.to_string())
             .map_err(|e| e.to_string())
             .and_then(|r| agent.run(r).map_err(|e| e.to_string())),
         None => builder
             .body(())
             .map_err(|e| e.to_string())
             .and_then(|r| agent.run(r).map_err(|e| e.to_string())),
-    };
-    let mut response = match sent {
-        Ok(r) => r,
-        Err(e) => return fail(e),
+    }
+}
+
+/// One HTTP request for a script, answered as JSON the prelude turns into a response object. An
+/// address behind a Cloudflare check that isn't passed goes into `wall`, for the user to pass.
+fn fetch_for_script(
+    agent: &ureq::Agent,
+    url: &str,
+    headers_json: &str,
+    method: &str,
+    body: Option<String>,
+    wall: &Mutex<Option<String>>,
+) -> String {
+    let fail = |detail: String| json!({ "error": detail }).to_string();
+    let headers: Map<String, Json> = serde_json::from_str(headers_json).unwrap_or_default();
+    let mut target = url.to_string();
+    let mut response = loop {
+        let used = clearances().get(&host_of(&target)).cloned();
+        let response = match send(
+            agent,
+            &target,
+            &headers,
+            method,
+            body.as_deref(),
+            used.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        // How Cloudflare marks a check page, whatever its status and text.
+        if !response
+            .headers()
+            .get("cf-mitigated")
+            .is_some_and(|v| v == "challenge")
+        {
+            break response;
+        }
+        let walled = ureq::ResponseExt::get_uri(&response).to_string();
+        let host = host_of(&walled);
+        // A redirect led to a site whose check is already passed: ask it directly, as that browser.
+        if host != host_of(&target) && clearances().contains_key(&host) {
+            target = walled;
+            continue;
+        }
+        // A pass that was used and refused has run out.
+        clearances().remove(&host);
+        wall.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(walled);
+        break response;
     };
     let status = response.status().as_u16();
     let final_url = ureq::ResponseExt::get_uri(&response).to_string();
@@ -630,7 +726,11 @@ fn install_web_fetch(ctx: &Ctx<'_>, web: Option<Arc<dyn WebFetcher>>) -> rquickj
     )
 }
 
-fn install_natives(ctx: &Ctx<'_>, logs: Arc<Mutex<VecDeque<String>>>) -> rquickjs::Result<()> {
+fn install_natives(
+    ctx: &Ctx<'_>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    wall: Arc<Mutex<Option<String>>>,
+) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     let agent = agent();
     globals.set(
@@ -638,7 +738,7 @@ fn install_natives(ctx: &Ctx<'_>, logs: Arc<Mutex<VecDeque<String>>>) -> rquickj
         Function::new(
             ctx.clone(),
             move |url: String, headers: String, method: String, body: Option<String>| {
-                fetch_for_script(&agent, &url, &headers, &method, body)
+                fetch_for_script(&agent, &url, &headers, &method, body, &wall)
             },
         )?,
     )?;
@@ -753,6 +853,7 @@ pub struct ModuleRunner {
     _runtime: Runtime,
     context: Context,
     logs: Arc<Mutex<VecDeque<String>>>,
+    wall: Arc<Mutex<Option<String>>>,
 }
 
 impl ModuleRunner {
@@ -797,8 +898,9 @@ impl ModuleRunner {
         runtime.set_max_stack_size(1024 * 1024);
         let context = Context::full(&runtime).map_err(setup)?;
         let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let wall = Arc::new(Mutex::new(None));
         context.with(|ctx| {
-            install_natives(&ctx, logs.clone()).map_err(setup)?;
+            install_natives(&ctx, logs.clone(), wall.clone()).map_err(setup)?;
             install_web_fetch(&ctx, web).map_err(setup)?;
             ctx.eval::<(), _>(PRELUDE)
                 .map_err(|e| ModuleError::Script {
@@ -816,6 +918,7 @@ impl ModuleRunner {
             _runtime: runtime,
             context,
             logs,
+            wall,
         })
     }
 
@@ -829,6 +932,12 @@ impl ModuleRunner {
 
     pub fn streams(&self, episode_url: String) -> Result<Vec<StreamResult>, ModuleError> {
         parse_streams(&self.call("extractStreamUrl", &episode_url)?)
+    }
+
+    /// The address a request since the last call stopped at because its site wants a Cloudflare
+    /// check. Once the user passes it, `module_set_clearance` lets the module through.
+    pub fn take_wall(&self) -> Option<String> {
+        self.wall.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// The script's console output since the last call, oldest first.
@@ -998,6 +1107,87 @@ mod tests {
         );
         assert!(matches!(runner(script).search("x".into()),
             Err(ModuleError::Script { detail }) if detail.contains("not available")));
+    }
+
+    /// A site that wants a check unless the request has the pass and the browser it was given to.
+    /// "/hop" redirects to the same server under its other name.
+    fn walled_site() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_lowercase();
+                let (head, body) = if request.starts_with("get /hop") {
+                    (
+                        format!("302 Found\r\nLocation: http://localhost:{port}/"),
+                        "",
+                    )
+                } else if request.contains("cf_clearance=ok")
+                    && request.contains("user-agent: browser")
+                    && request.contains("mine=1")
+                {
+                    ("200 OK".to_string(), "in")
+                } else {
+                    (
+                        "403 Forbidden\r\ncf-mitigated: challenge".to_string(),
+                        "wait",
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_check_the_user_passed_lets_the_module_through() {
+        let port = walled_site();
+        let r = runner(
+            r#"async function searchResults(url) {
+                const page = await fetchv2(url, { 'user-agent': 'module', Cookie: 'mine=1' });
+                return JSON.stringify([{ title: page.text(), image: '', href: '' + page.status }]);
+            }"#,
+        );
+        let ask = |path: &str| {
+            r.search(format!("http://127.0.0.1:{port}{path}")).unwrap()[0]
+                .title
+                .clone()
+        };
+        assert_eq!(ask("/hop"), "wait");
+        assert_eq!(r.take_wall(), Some(format!("http://localhost:{port}/")));
+        assert_eq!(r.take_wall(), None);
+
+        module_set_clearance(
+            "localhost".into(),
+            "cf_clearance=ok".into(),
+            "Browser".into(),
+        );
+        assert_eq!(ask("/hop"), "in");
+        assert_eq!(r.take_wall(), None);
+
+        // A pass the site no longer takes is dropped and asked for again, without looping.
+        module_set_clearance(
+            "localhost".into(),
+            "cf_clearance=old".into(),
+            "Browser".into(),
+        );
+        assert_eq!(ask("/hop"), "wait");
+        assert!(r.take_wall().is_some());
+        assert!(!clearances().contains_key("localhost"));
     }
 
     #[test]
