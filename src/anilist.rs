@@ -535,6 +535,15 @@ impl AniListClient {
         parse_page(&self.post(&query, json!({ "search": keyword }))?)
     }
 
+    /// Manga by title. Novels share the type, and often the title, so they are left out.
+    pub fn search_manga(&self, keyword: String) -> Result<Vec<Media>, AniListError> {
+        let query = format!(
+            "query ($search: String) {{ Page(page: 1, perPage: {SEARCH_LENGTH}) {{
+              media(search: $search, type: MANGA, format_not: NOVEL, sort: SEARCH_MATCH, isAdult: false) {{ {MEDIA_FIELDS} chapters }} }} }}"
+        );
+        parse_page(&self.post(&query, json!({ "search": keyword }))?)
+    }
+
     pub fn detail(&self, id: i64) -> Result<Media, AniListError> {
         let query = "query ($id: Int) { Media(id: $id, type: ANIME) {
               id idMal title { romaji english native } coverImage { large extraLarge } bannerImage

@@ -61,6 +61,16 @@ pub struct ReadingProgress {
     pub updated_at: i64,
 }
 
+/// Which AniList entry a module's manga is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct MangaLink {
+    pub module_id: String,
+    pub manga_href: String,
+    /// None when the user chose not to track it.
+    pub anilist_id: Option<i64>,
+    pub title: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     items: Vec<WatchProgress>,
@@ -72,6 +82,8 @@ struct State {
     /// (module, manga, chapter) for every chapter read to its end.
     #[serde(default)]
     read: BTreeSet<(String, String, String)>,
+    #[serde(default)]
+    links: Vec<MangaLink>,
 }
 
 /// The key progress is stored under: the AniList id when known, else the module's page.
@@ -267,6 +279,23 @@ impl WatchLibrary {
             .collect()
     }
 
+    pub fn manga_link(&self, module_id: String, manga_href: String) -> Option<MangaLink> {
+        self.state()
+            .links
+            .iter()
+            .find(|l| (&l.module_id, &l.manga_href) == (&module_id, &manga_href))
+            .cloned()
+    }
+
+    pub fn set_manga_link(&self, link: MangaLink) -> Result<(), LibraryError> {
+        let mut state = self.state();
+        state
+            .links
+            .retain(|l| (&l.module_id, &l.manga_href) != (&link.module_id, &link.manga_href));
+        state.links.push(link);
+        self.persist(&state)
+    }
+
     /// Takes a manga off Continue Reading. Its read chapters stay read.
     pub fn remove_reading(
         &self,
@@ -424,6 +453,16 @@ mod tests {
         assert_eq!((cards[0].chapter_href.as_str(), cards[0].page), ("2", 1));
         assert_eq!(lib.read_chapters("m".into(), "a".into()), ["1"]);
         assert!(lib.read_chapters("m".into(), "b".into()).is_empty());
+        let link = |id| MangaLink {
+            module_id: "m".into(),
+            manga_href: "a".into(),
+            anilist_id: id,
+            title: "T".into(),
+        };
+        lib.set_manga_link(link(Some(7))).unwrap();
+        lib.set_manga_link(link(None)).unwrap();
+        assert_eq!(lib.manga_link("m".into(), "a".into()), Some(link(None)));
+        assert_eq!(lib.manga_link("m".into(), "b".into()), None);
         lib.remove_reading("m".into(), "a".into()).unwrap();
         assert_eq!(lib.continue_reading().len(), 1);
         assert_eq!(lib.read_chapters("m".into(), "a".into()), ["1"]);

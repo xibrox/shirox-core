@@ -124,6 +124,52 @@ fn decide(
     }
 }
 
+/// What reading a chapter does. Progress only ever goes up, and reading again stays reading again.
+/// The last chapter completes a manga whose length AniList knows, which it does once it's finished.
+fn decide_manga(
+    current: Option<ListStatus>,
+    current_progress: i32,
+    chapter: i32,
+    total: Option<i32>,
+) -> Decision {
+    let total = total.filter(|t| *t > 0);
+    let progress = total.map_or(chapter, |t| chapter.min(t));
+    if current.is_some() && progress <= current_progress {
+        return Decision::Skip;
+    }
+    let status = match current {
+        _ if total == Some(progress) => ListStatus::Completed,
+        Some(ListStatus::Repeating) => ListStatus::Repeating,
+        _ => ListStatus::Current,
+    };
+    Decision::Write {
+        status,
+        progress,
+        increment_repeat: false,
+    }
+}
+
+/// The result that is the manga a module calls `title`: one of the first three with that very title,
+/// compared by letters and digits, since sites and AniList write apostrophes and dashes differently.
+/// None rather than a guess, which would change the wrong entry on the user's list.
+#[uniffi::export]
+pub fn anilist_same_title(title: String, results: Vec<Media>) -> Option<Media> {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let wanted = plain(&title);
+    results.into_iter().take(3).find(|m| {
+        !wanted.is_empty()
+            && [&m.title.english, &m.title.romaji, &m.title.native]
+                .into_iter()
+                .flatten()
+                .any(|t| plain(t) == wanted)
+    })
+}
+
 #[derive(Deserialize)]
 #[allow(non_snake_case)]
 struct RawViewerData {
@@ -151,6 +197,7 @@ struct RawEntryData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawEntryMedia {
+    chapters: Option<i32>,
     media_list_entry: Option<RawEntry>,
 }
 
@@ -186,12 +233,15 @@ struct RawListEntry {
     media: RawMedia,
 }
 
-/// A status this doesn't know is an error, so it can't pass for a show that isn't on the list.
 fn parse_state(body: &str) -> Result<ListState, AniListError> {
-    let entry = checked(decode::<RawEntryData>(body)?)?
+    let media = checked(decode::<RawEntryData>(body)?)?
         .Media
-        .ok_or(AniListError::NoData)?
-        .media_list_entry;
+        .ok_or(AniListError::NoData)?;
+    state_of(media.media_list_entry)
+}
+
+/// A status this doesn't know is an error, so it can't pass for a show that isn't on the list.
+fn state_of(entry: Option<RawEntry>) -> Result<ListState, AniListError> {
     let Some(entry) = entry else {
         return Ok(ListState {
             status: None,
@@ -359,6 +409,34 @@ impl AniListClient {
             }
         }
     }
+
+    /// Records a read chapter on the signed-in user's list.
+    pub fn track_chapter(
+        &self,
+        token: String,
+        media_id: i64,
+        chapter: i32,
+    ) -> Result<TrackResult, AniListError> {
+        let body = self.post_as(
+            Some(&token),
+            "query ($id: Int) { Media(id: $id) { chapters mediaListEntry { status progress repeat } } }",
+            json!({ "id": media_id }),
+        )?;
+        let media = checked(decode::<RawEntryData>(&body)?)?
+            .Media
+            .ok_or(AniListError::NoData)?;
+        let total = media.chapters;
+        let entry = state_of(media.media_list_entry)?;
+        match decide_manga(entry.status, entry.progress, chapter, total) {
+            Decision::Skip => Ok(TrackResult::Skipped),
+            Decision::Write {
+                status, progress, ..
+            } => {
+                self.save_entry(token, media_id, status, progress, None)?;
+                Ok(TrackResult::Saved { status, progress })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +515,52 @@ mod tests {
             decide(Some(Repeating), 11, 12, Some(12), true, true),
             write(Completed, 12, false)
         );
+    }
+
+    #[test]
+    fn a_chapter_only_moves_manga_forward() {
+        assert_eq!(decide_manga(None, 0, 1, None), write(Current, 1, false));
+        assert_eq!(
+            decide_manga(Some(Paused), 4, 5, None),
+            write(Current, 5, false)
+        );
+        assert_eq!(decide_manga(Some(Current), 5, 5, None), Decision::Skip);
+        assert_eq!(
+            decide_manga(Some(Completed), 61, 1, Some(61)),
+            Decision::Skip,
+            "a finished manga opened again"
+        );
+        assert_eq!(
+            decide_manga(Some(Repeating), 5, 6, Some(61)),
+            write(Repeating, 6, false)
+        );
+        assert_eq!(
+            decide_manga(Some(Current), 60, 63, Some(61)),
+            write(Completed, 61, false),
+            "the module counts more chapters"
+        );
+    }
+
+    #[test]
+    fn only_the_same_title_matches() {
+        let media = |id: i64, english: &str| -> Media {
+            serde_json::from_value::<RawMedia>(
+                json!({ "id": id, "title": { "romaji": "R", "english": english, "native": null } }),
+            )
+            .unwrap()
+            .into()
+        };
+        let results = vec![
+            media(1, "Frieren Anthology"),
+            media(2, "Frieren: Beyond Journey\u{2019}s End"),
+            media(3, "x"),
+            media(4, "Late"),
+        ];
+        let find = |t: &str| anilist_same_title(t.into(), results.clone()).map(|m| m.id);
+        assert_eq!(find("Frieren - Beyond Journey's End"), Some(2));
+        assert_eq!(find("Frieren"), None);
+        assert_eq!(find("Late"), None);
+        assert_eq!(find("?!"), None);
     }
 
     #[test]
