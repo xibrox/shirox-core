@@ -3,6 +3,7 @@
 //! instead of JavaScriptCore. Calls block (network and script), so apps call them off the main thread.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -394,8 +395,74 @@ const PRELUDE: &str = r#"
     }
     g.soraFetch = shiroxSoraFetch;
     g.fetch = function (url, options) { return shiroxSoraFetch(url, options); };
-    g.networkFetch = g.networkFetchSimple = function () {
-        return Promise.reject('networkFetch (a hidden web view) is not available on this platform');
+
+    // networkFetch loads a page in the app's hidden web view and answers with the addresses it
+    // requested. It runs beside the script, so several at once don't wait for each other.
+    var later = function (fn, ms) { g.setTimeout(fn, ms); };
+    function webFetch(url, o) {
+        return new Promise(function (resolve, reject) {
+            var id = __shiroxWebStart(String(url || ''), JSON.stringify(o));
+            if (id < 0) { reject('networkFetch (a hidden web view) is not available on this platform'); return; }
+            (function poll() {
+                var answer = __shiroxWebTake(id);
+                if (answer == null) { later(poll, 50); return; }
+                var r;
+                try { r = JSON.parse(answer); } catch (e) { reject('networkFetch: ' + e); return; }
+                r.requests = r.requests || [];
+                resolve({
+                    url: r.url || url, requests: r.requests, html: r.html || null, cookies: r.cookies || null,
+                    success: !!r.success, error: r.error || null, totalRequests: r.requests.length,
+                    cutoffTriggered: !!r.cutoffUrl, cutoffUrl: r.cutoffUrl || null,
+                    htmlCaptured: !!r.html, cookiesCaptured: !!r.cookies,
+                    elementsClicked: r.elementsClicked || [], waitResults: r.waitResults || {}
+                });
+            })();
+        });
+    }
+    function list(x) { return x == null ? [] : Array.isArray(x) ? x : [x]; }
+    function webOptions(o, more) {
+        o = Object.assign({}, o || {}, more || {});
+        return {
+            timeoutSeconds: +o.timeoutSeconds || 10,
+            headers: o.headers || {},
+            cutoff: o.cutoff || null,
+            returnHTML: !!o.returnHTML,
+            returnCookies: o.returnCookies !== undefined ? !!o.returnCookies : true,
+            clickSelectors: list(o.clickSelectors),
+            waitForSelectors: list(o.waitForSelectors),
+            maxWaitTime: +o.maxWaitTime || 5,
+            htmlContent: o.htmlContent || null
+        };
+    }
+    g.networkFetch = function (url, options, headers, cutoff) {
+        if (typeof options === 'number') options = { timeoutSeconds: options, headers: headers, cutoff: cutoff };
+        return webFetch(url, webOptions(options));
+    };
+    g.networkFetchWithHTML = function (url, seconds) {
+        return webFetch(url, webOptions({ timeoutSeconds: seconds, returnHTML: true }));
+    };
+    g.networkFetchWithCutoff = function (url, cutoff, seconds) {
+        return webFetch(url, webOptions({ timeoutSeconds: seconds, cutoff: cutoff }));
+    };
+    g.networkFetchWithClicks = function (url, clicks, options) {
+        return webFetch(url, webOptions(options, { clickSelectors: clicks }));
+    };
+    g.networkFetchWithWaitAndClick = function (url, waits, clicks, options) {
+        return webFetch(url, webOptions(options, { waitForSelectors: waits, clickSelectors: clicks }));
+    };
+    g.networkFetchFromHTML = function (html, options) {
+        return webFetch('', webOptions(options, { htmlContent: html }));
+    };
+    g.networkFetchSimple = function (url, options) {
+        if (typeof options === 'number') options = { timeoutSeconds: options };
+        options = options || {};
+        return webFetch(url, webOptions({
+            timeoutSeconds: options.timeoutSeconds || 5, headers: options.headers,
+            htmlContent: options.htmlContent, returnCookies: false
+        }));
+    };
+    g.networkFetchSimpleFromHTML = function (html, options) {
+        return g.networkFetchSimple('', Object.assign({}, options || {}, { htmlContent: html }));
     };
 
     g.btoa = function (s) { return __shiroxBtoa(String(s)); };
@@ -513,6 +580,54 @@ fn fetch_for_script(
         }
     };
     json!({ "status": status, "url": final_url, "headers": response_headers, "body": body, "raw": raw }).to_string()
+}
+
+/// The app's hidden web view, for modules that need a real page load.
+#[uniffi::export(with_foreign)]
+pub trait WebFetcher: Send + Sync {
+    /// Loads a page and answers as JSON (`url`, `requests`, `html`, `cookies`, `success`, `error`,
+    /// `cutoffUrl`, `elementsClicked`, `waitResults`). `options` is the JSON the prelude's
+    /// `webOptions` builds. Blocks, on a thread of its own.
+    fn fetch(&self, url: String, options: String) -> String;
+}
+
+/// Page loads a script has started: none while loading, the answer once done.
+type WebLoads = Arc<Mutex<HashMap<i32, Option<String>>>>;
+
+fn install_web_fetch(ctx: &Ctx<'_>, web: Option<Arc<dyn WebFetcher>>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    let loads = WebLoads::default();
+    let next_id = AtomicI32::new(0);
+    let started = loads.clone();
+    globals.set(
+        "__shiroxWebStart",
+        Function::new(ctx.clone(), move |url: String, options: String| -> i32 {
+            let Some(web) = web.clone() else { return -1 };
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            let loads = started.clone();
+            loads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, None);
+            std::thread::spawn(move || {
+                let answer = web.fetch(url, options);
+                loads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, Some(answer));
+            });
+            id
+        })?,
+    )?;
+    globals.set(
+        "__shiroxWebTake",
+        Function::new(ctx.clone(), move |id: i32| -> Option<String> {
+            let mut loads = loads.lock().unwrap_or_else(|e| e.into_inner());
+            let answer = loads.get_mut(&id)?.take()?;
+            loads.remove(&id);
+            Some(answer)
+        })?,
+    )
 }
 
 fn install_natives(ctx: &Ctx<'_>, logs: Arc<Mutex<VecDeque<String>>>) -> rquickjs::Result<()> {
@@ -670,9 +785,10 @@ impl ModuleRunner {
 #[uniffi::export]
 impl ModuleRunner {
     /// Loads a module's script. A script that throws while loading still loads, as in the Swift
-    /// app: its functions may work anyway, and the error is in `take_logs()`.
+    /// app: its functions may work anyway, and the error is in `take_logs()`. Without `web`,
+    /// `networkFetch` is refused.
     #[uniffi::constructor]
-    pub fn new(script: String) -> Result<Self, ModuleError> {
+    pub fn new(script: String, web: Option<Arc<dyn WebFetcher>>) -> Result<Self, ModuleError> {
         let setup = |e: rquickjs::Error| ModuleError::Script {
             detail: e.to_string(),
         };
@@ -683,6 +799,7 @@ impl ModuleRunner {
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         context.with(|ctx| {
             install_natives(&ctx, logs.clone()).map_err(setup)?;
+            install_web_fetch(&ctx, web).map_err(setup)?;
             ctx.eval::<(), _>(PRELUDE)
                 .map_err(|e| ModuleError::Script {
                     detail: exception_text(&ctx, e),
@@ -729,7 +846,7 @@ mod tests {
     use super::*;
 
     fn runner(script: &str) -> ModuleRunner {
-        ModuleRunner::new(script.into()).unwrap()
+        ModuleRunner::new(script.into(), None).unwrap()
     }
 
     #[test]
@@ -831,6 +948,58 @@ mod tests {
         ));
     }
 
+    struct FakeWeb;
+    impl WebFetcher for FakeWeb {
+        fn fetch(&self, url: String, options: String) -> String {
+            std::thread::sleep(Duration::from_millis(200));
+            let options: Json = serde_json::from_str(&options).unwrap();
+            json!({ "success": true, "url": url, "requests": [url, options.to_string()],
+                "cutoffUrl": options["cutoff"] })
+            .to_string()
+        }
+    }
+
+    #[test]
+    fn network_fetch_loads_pages_side_by_side() {
+        let script = r#"
+            async function searchResults(k) {
+                const [a, b] = await Promise.all([
+                    networkFetch('https://a/', 7, { Referer: 'r' }, '.m3u8'),
+                    networkFetchWithClicks('https://b/', '.play', { returnHTML: true })
+                ]);
+                const first = JSON.parse(a.requests[1]), second = JSON.parse(b.requests[1]);
+                return JSON.stringify([
+                    { title: a.cutoffUrl + a.cutoffTriggered + a.totalRequests, image: '' + first.timeoutSeconds, href: first.headers.Referer },
+                    { title: '' + b.cutoffTriggered, image: second.clickSelectors[0] + second.timeoutSeconds, href: '' + second.returnHTML }
+                ]);
+            }"#;
+        let r = ModuleRunner::new(script.into(), Some(Arc::new(FakeWeb))).unwrap();
+        let started = Instant::now();
+        let got = r.search("x".into()).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(390),
+            "one after the other"
+        );
+        assert_eq!(
+            (
+                got[0].title.as_str(),
+                got[0].image.as_str(),
+                got[0].href.as_str()
+            ),
+            (".m3u8true2", "7", "r")
+        );
+        assert_eq!(
+            (
+                got[1].title.as_str(),
+                got[1].image.as_str(),
+                got[1].href.as_str()
+            ),
+            ("false", ".play10", "true")
+        );
+        assert!(matches!(runner(script).search("x".into()),
+            Err(ModuleError::Script { detail }) if detail.contains("not available")));
+    }
+
     #[test]
     fn a_broken_script_still_loads() {
         let r = runner("function extractEpisodes() { return '[]'; }\nthis is not javascript");
@@ -900,6 +1069,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let r = ModuleRunner::new(
                         std::fs::read_to_string(format!("{dir}/{name}/{name}.js")).unwrap(),
+                        None,
                     )
                     .unwrap();
                     let outcome = (|| {
@@ -972,7 +1142,7 @@ mod tests {
                     let Ok(source) = std::fs::read_to_string(&script) else {
                         return format!("{name}: no script");
                     };
-                    let runner = match ModuleRunner::new(source) {
+                    let runner = match ModuleRunner::new(source, None) {
                         Ok(r) => r,
                         Err(e) => return format!("{name}: {e}"),
                     };
