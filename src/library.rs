@@ -31,6 +31,10 @@ pub struct WatchProgress {
     /// The show's page on the module, to list its episodes again.
     pub detail_href: Option<String>,
     pub episode_number: i32,
+    /// An extra such as 12.5, numbered 12 here: it never counts as that episode.
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub is_extra: bool,
     /// The episode's own href; none on an "Up Next" card nobody has started.
     pub episode_href: Option<String>,
     /// The stream played, to pick the same one when resuming.
@@ -76,6 +80,9 @@ struct State {
     items: Vec<WatchProgress>,
     /// "show_key#episode" for every finished episode.
     watched: BTreeSet<String>,
+    /// (show_key, episode_href) for the same: numbers repeat when a module lists several seasons.
+    #[serde(default)]
+    watched_links: BTreeSet<(String, String)>,
     // Files from before manga have neither.
     #[serde(default)]
     reading: Vec<ReadingProgress>,
@@ -126,6 +133,7 @@ fn next_up(item: &WatchProgress) -> Option<WatchProgress> {
     }
     Some(WatchProgress {
         episode_number: next,
+        is_extra: false,
         // `stream_title` stays, so the next episode starts on the same stream.
         episode_href: None,
         watched_seconds: 0.0,
@@ -195,9 +203,16 @@ impl WatchLibrary {
         let finished = item.total_seconds > 0.0
             && item.watched_seconds / item.total_seconds >= watched_fraction;
         let card = if finished {
-            state
-                .watched
-                .insert(watched_key(&item.show_key, item.episode_number));
+            if !item.is_extra {
+                state
+                    .watched
+                    .insert(watched_key(&item.show_key, item.episode_number));
+            }
+            if let Some(href) = &item.episode_href {
+                state
+                    .watched_links
+                    .insert((item.show_key.clone(), href.clone()));
+            }
             next_up(&item)
         } else {
             Some(item)
@@ -231,6 +246,16 @@ impl WatchLibrary {
         self.state()
             .watched
             .contains(&watched_key(&show_key, episode_number))
+    }
+
+    /// The episodes of a show watched to their end, by href.
+    pub fn watched_links(&self, show_key: String) -> Vec<String> {
+        self.state()
+            .watched_links
+            .iter()
+            .filter(|(show, _)| *show == show_key)
+            .map(|(_, href)| href.clone())
+            .collect()
     }
 
     /// Takes a show off Continue Watching. Its watched episodes stay watched.
@@ -343,6 +368,7 @@ mod tests {
             module_id: Some("m".into()),
             detail_href: Some("/show".into()),
             episode_number: episode,
+            is_extra: false,
             episode_href: Some(format!("/show/{episode}")),
             stream_title: Some("SUB".into()),
             watched_seconds: watched,
@@ -397,6 +423,21 @@ mod tests {
             lib.progress("a".into(), 4).is_none(),
             "nothing to resume on an Up Next card"
         );
+    }
+
+    #[test]
+    fn an_extra_is_watched_by_its_link_only() {
+        let lib = WatchLibrary::new(temp_path("extra"));
+        let extra = WatchProgress {
+            is_extra: true,
+            episode_href: Some("/show/11.5".into()),
+            ..item("a", 11, 1400.0, 1400.0)
+        };
+        lib.save_progress(extra, 0.9).unwrap();
+        assert!(!lib.is_watched("a".into(), 11));
+        assert_eq!(lib.watched_links("a".into()), ["/show/11.5"]);
+        let card = &lib.continue_watching()[0];
+        assert_eq!((card.episode_number, card.is_extra), (12, false));
     }
 
     #[test]

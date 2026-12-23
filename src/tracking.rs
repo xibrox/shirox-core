@@ -92,8 +92,8 @@ enum Decision {
     },
 }
 
-/// The same rules as the Apple app: a finished show starts a rewatch, the last episode
-/// completes it, and with `never_reduce` an episode at or below the tracked one changes nothing.
+/// The same rules as the Apple app: a finished show starts a rewatch, unless it's only the last
+/// episode seen again; the last episode completes it, and with `never_reduce` an episode at or below the tracked one changes nothing.
 fn decide(
     current: Option<ListStatus>,
     current_progress: i32,
@@ -111,6 +111,7 @@ fn decide(
         Some(ListStatus::Completed) if total_episodes == Some(1) => {
             write(ListStatus::Completed, true)
         }
+        Some(ListStatus::Completed) if is_completed => Decision::Skip,
         Some(ListStatus::Completed) => write(ListStatus::Repeating, true),
         Some(ListStatus::Repeating) if is_completed => write(ListStatus::Completed, false),
         _ if never_reduce && episode <= current_progress => Decision::Skip,
@@ -496,6 +497,11 @@ mod tests {
         assert_eq!(
             decide(Some(Completed), 12, 1, Some(12), false, true),
             write(Repeating, 1, true)
+        );
+        // Its last episode seen again is no rewatch, and would leave the show unfinished.
+        assert_eq!(
+            decide(Some(Completed), 12, 12, Some(12), true, false),
+            Decision::Skip
         );
         // A movie stays completed and counts one more viewing.
         assert_eq!(

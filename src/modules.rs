@@ -971,9 +971,9 @@ fn drive<'js>(
     ctx: &Ctx<'js>,
     promise: &Promise<'js>,
     function: &str,
+    deadline: Instant,
 ) -> Result<String, ModuleError> {
     let script = |detail: String| ModuleError::Script { detail };
-    let deadline = Instant::now() + CALL_TIMEOUT;
     let next_timer: Function = ctx
         .globals()
         .get("__shiroxNextTimer")
@@ -1010,6 +1010,9 @@ pub struct ModuleRunner {
     // Kept alive for the context, which runs on it.
     _runtime: Runtime,
     context: Context,
+    /// When the script now running is stopped, even in the middle of a loop.
+    deadline: Arc<Mutex<Instant>>,
+    time_limit: Duration,
     logs: Arc<Mutex<VecDeque<String>>>,
     wall: Arc<Mutex<Option<String>>>,
 }
@@ -1018,6 +1021,8 @@ impl ModuleRunner {
     /// Calls a module function and waits for its answer. The context lock makes calls take turns.
     fn call(&self, function: &str, argument: &str) -> Result<String, ModuleError> {
         self.context.with(|ctx| {
+            let deadline = Instant::now() + self.time_limit;
+            *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
             let f: Value = ctx
                 .globals()
                 .get(function)
@@ -1029,11 +1034,16 @@ impl ModuleRunner {
                     name: function.to_string(),
                 });
             };
-            let value: Value = f.call((argument,)).map_err(|e| ModuleError::Script {
-                detail: exception_text(&ctx, e),
+            let value: Value = f.call((argument,)).map_err(|e| {
+                if Instant::now() >= deadline {
+                    return ModuleError::TimedOut;
+                }
+                ModuleError::Script {
+                    detail: exception_text(&ctx, e),
+                }
             })?;
             match value.as_promise() {
-                Some(promise) => drive(&ctx, promise, function),
+                Some(promise) => drive(&ctx, promise, function, deadline),
                 // A synchronous module function returns its answer directly.
                 None => Ok(value_text(&ctx, value).unwrap_or_default()),
             }
@@ -1054,6 +1064,11 @@ impl ModuleRunner {
         let runtime = Runtime::new().map_err(setup)?;
         runtime.set_memory_limit(256 * 1024 * 1024);
         runtime.set_max_stack_size(1024 * 1024);
+        let deadline = Arc::new(Mutex::new(Instant::now() + CALL_TIMEOUT));
+        let limit = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            Instant::now() >= *limit.lock().unwrap_or_else(|e| e.into_inner())
+        })));
         let context = Context::full(&runtime).map_err(setup)?;
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         let wall = Arc::new(Mutex::new(None));
@@ -1075,6 +1090,8 @@ impl ModuleRunner {
         Ok(ModuleRunner {
             _runtime: runtime,
             context,
+            deadline,
+            time_limit: CALL_TIMEOUT,
             logs,
             wall,
         })
@@ -1135,6 +1152,23 @@ mod tests {
 
     fn runner(script: &str) -> ModuleRunner {
         ModuleRunner::new(script.into(), None).unwrap()
+    }
+
+    #[test]
+    fn an_endless_script_is_stopped_and_the_module_still_works() {
+        let mut runner = runner(
+            r#"function searchResults(q) { while (q === "loop") {} return "[]"; }
+            async function extractEpisodes(u) { await null; while (u === "loop") {} return "[]"; }
+            function extractStreamUrl(u) {
+                return new Promise(() => { (function again() { Promise.resolve().then(again); })(); });
+            }"#,
+        );
+        runner.time_limit = Duration::from_millis(200);
+        assert_eq!(runner.search("loop".into()), Err(ModuleError::TimedOut));
+        assert!(runner.episodes("loop".into()).is_err());
+        assert!(runner.streams("x".into()).is_err());
+        assert_eq!(runner.search("x".into()), Ok(vec![]));
+        assert_eq!(runner.episodes("x".into()), Ok(vec![]));
     }
 
     #[test]
