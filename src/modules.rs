@@ -306,13 +306,15 @@ fn parse_chapters(json: &str) -> Result<Vec<MangaChapter>, ModuleError> {
                 Json::String(s) => s.clone(),
                 other => other.to_string(),
             };
+            let title = str_field(first, "title").unwrap_or_default();
             Some(MangaChapter {
                 href: non_empty(str_field(first, "id"))?,
                 number: first
                     .get("chapter")
                     .and_then(Json::as_f64)
                     .or_else(|| label.parse().ok())
-                    .filter(|n: &f64| n.is_finite()),
+                    .filter(|n: &f64| n.is_finite())
+                    .map(|n| with_decimals(n, title)),
                 title: non_empty(str_field(first, "title"))
                     .or(non_empty(str_field(first, "scanlation_group"))),
                 label,
@@ -324,6 +326,20 @@ fn parse_chapters(json: &str) -> Result<Vec<MangaChapter>, ModuleError> {
         (a, b) => b.is_some().cmp(&a.is_some()),
     });
     Ok(chapters)
+}
+
+/// Some modules cut "Chapter 5.5" down to 5, which would put it before or in place of chapter 5. The
+/// title has the whole number.
+fn with_decimals(number: f64, title: &str) -> f64 {
+    title
+        .split_whitespace()
+        .filter_map(|word| {
+            word.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .ok()
+        })
+        .find(|n: &f64| n.trunc() == number)
+        .unwrap_or(number)
 }
 
 /// Pages are addresses, or `{url, headers}`. Picture servers often check that the request comes
@@ -1109,6 +1125,28 @@ mod tests {
 
     fn runner(script: &str) -> ModuleRunner {
         ModuleRunner::new(script.into(), None).unwrap()
+    }
+
+    #[test]
+    fn chapters_keep_their_decimals_and_order() {
+        let json = r#"{"en": [["6", [{"id": "/6", "title": "Chapter 6", "chapter": 6}]],
+            ["5", [{"id": "/5.5", "title": "Chapter 5.5", "chapter": 5}]],
+            ["5", [{"id": "/5", "title": "Chapter 5", "chapter": 5}]],
+            ["4", [{"id": "/4", "title": "Volume 2 Chapter 4.", "chapter": 4}]],
+            ["3", [{"id": "/3", "title": "The End", "chapter": 3}]]]}"#;
+        let chapters = parse_chapters(json).unwrap();
+        let found: Vec<_> = chapters
+            .iter()
+            .map(|c| (c.href.as_str(), c.number))
+            .collect();
+        let expected = [
+            ("/3", 3.0),
+            ("/4", 4.0),
+            ("/5", 5.0),
+            ("/5.5", 5.5),
+            ("/6", 6.0),
+        ];
+        assert_eq!(found, expected.map(|(href, n)| (href, Some(n))));
     }
 
     #[test]
