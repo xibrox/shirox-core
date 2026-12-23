@@ -8,6 +8,7 @@ is built on it. The Apple app has its own Swift code and doesn't use it.
 - `modules.rs`: runs modules' scripts in QuickJS
 - `hls.rs`: reads HLS playlists
 - `library.rs`: Continue Watching and Continue Reading
+- `skips.rs`: where the opening and credits are
 - `tracking.rs`: when and how an AniList entry moves along
 
 ## Tests
