@@ -59,9 +59,19 @@ pub struct ModuleManifest {
 
 #[uniffi::export]
 pub fn module_parse_manifest(json: String) -> Result<ModuleManifest, ModuleError> {
-    serde_json::from_str(&json).map_err(|e| ModuleError::BadManifest {
+    let bad = |e: serde_json::Error| ModuleError::BadManifest {
         detail: e.to_string(),
-    })
+    };
+    let mut fields: Map<String, Json> = serde_json::from_str(&json).map_err(bad)?;
+    // Some give both spellings, to suit every app; together they'd count as a field given twice.
+    for (ours, luna) in [("iconUrl", "iconURL"), ("scriptUrl", "scriptURL")] {
+        if fields.get(ours).is_some_and(|v| !v.is_null()) {
+            fields.remove(luna);
+        } else if fields.contains_key(luna) {
+            fields.remove(ours);
+        }
+    }
+    serde_json::from_value(Json::Object(fields)).map_err(bad)
 }
 
 fn agent() -> ureq::Agent {
@@ -1147,6 +1157,13 @@ mod tests {
             ("/6", 6.0),
         ];
         assert_eq!(found, expected.map(|(href, n)| (href, Some(n))));
+    }
+
+    #[test]
+    fn reads_a_manifest_with_both_spellings() {
+        let both = r#"{"sourceName":"A","version":"1","type":"anime","iconUrl":null,"iconURL":"i","scriptUrl":"s","scriptURL":"other"}"#;
+        let m = module_parse_manifest(both.into()).unwrap();
+        assert_eq!((m.icon_url.as_deref(), &*m.script_url), (Some("i"), "s"));
     }
 
     #[test]
