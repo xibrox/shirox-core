@@ -269,13 +269,30 @@ fn parse_home(body: &str) -> Result<HomeFeed, AniListError> {
     let row = |p: Option<RawPage>| {
         p.map_or_else(Vec::new, |p| p.media.into_iter().map(Media::from).collect())
     };
-    Ok(HomeFeed {
+    let feed = HomeFeed {
         trending: row(feed.trending),
         seasonal: row(feed.seasonal),
         last_season: row(feed.last_season),
         popular: row(feed.popular),
         top_rated: row(feed.top_rated),
-    })
+    };
+    // Every list missing is no answer: taken for one, Home stayed blank until it was refreshed.
+    if [
+        &feed.trending,
+        &feed.seasonal,
+        &feed.last_season,
+        &feed.popular,
+        &feed.top_rated,
+    ]
+    .iter()
+    .all(|r| r.is_empty())
+    {
+        return Err(response
+            .errors
+            .filter(|e| !e.is_empty())
+            .map_or(AniListError::NoData, |e| graphql_failure(&e)));
+    }
+    Ok(feed)
 }
 
 /// The first non-empty `errors[].message` AniList put in a body.
@@ -619,6 +636,8 @@ mod tests {
         let feed = parse_home(body).unwrap();
         assert_eq!(feed.trending.len(), 1);
         assert!(feed.seasonal.is_empty() && feed.top_rated.is_empty());
+        let empty = r#"{"data":{"trending":null,"seasonal":{"media":[]},"lastSeason":null,"popular":null,"topRated":null}}"#;
+        assert_eq!(parse_home(empty), Err(AniListError::NoData));
         let none = r#"{"data":null,"errors":[{"message":"down","status":500}]}"#;
         assert_eq!(
             parse_home(none),
