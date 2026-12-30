@@ -45,6 +45,22 @@ pub struct WatchProgress {
     pub is_airing: Option<bool>,
     /// Unix seconds; set when saved.
     pub updated_at: i64,
+    /// A movie's or show's IMDb id.
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub title_id: Option<String>,
+    /// One thing to watch, with no episode to name.
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub is_movie: bool,
+    /// Where a list has several seasons, whose numbers start again in each.
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub season: Option<i32>,
+    /// On an "Up Next" card: the episode it follows, since the number alone could be another season's.
+    #[serde(default)]
+    #[uniffi(default = None)]
+    pub after_href: Option<String>,
 }
 
 /// Where a manga was left; one per manga.
@@ -136,6 +152,7 @@ fn next_up(item: &WatchProgress) -> Option<WatchProgress> {
         is_extra: false,
         // `stream_title` stays, so the next episode starts on the same stream.
         episode_href: None,
+        after_href: item.episode_href.clone(),
         watched_seconds: 0.0,
         total_seconds: 0.0,
         ..item.clone()
@@ -376,6 +393,10 @@ mod tests {
             total_episodes: Some(12),
             is_airing: Some(false),
             updated_at: 0,
+            title_id: None,
+            is_movie: false,
+            season: None,
+            after_href: None,
         }
     }
 
@@ -406,6 +427,7 @@ mod tests {
             .unwrap();
         assert!(lib.is_watched("a".into(), 3));
         let card = &lib.continue_watching()[0];
+        assert_eq!(card.after_href.as_deref(), Some("/show/3"));
         assert_eq!(
             (
                 card.episode_number,

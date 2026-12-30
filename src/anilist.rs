@@ -375,7 +375,7 @@ fn season_of(month: u32) -> &'static str {
 
 /// The civil (year, month) of a Unix time, in UTC.
 /// shortcut: UTC, not the device's time zone; the season can be a few hours early or late at a boundary.
-fn year_month(unix_secs: i64) -> (i32, u32) {
+pub(crate) fn year_month(unix_secs: i64) -> (i32, u32) {
     // Howard Hinnant's days-to-civil algorithm.
     let z = unix_secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);

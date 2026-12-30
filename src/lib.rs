@@ -6,6 +6,7 @@ pub mod hls;
 pub mod library;
 pub mod modules;
 pub mod skips;
+pub mod titles;
 pub mod tracking;
 
 uniffi::setup_scaffolding!();
