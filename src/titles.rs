@@ -92,6 +92,8 @@ pub struct TitleRow {
 #[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
 pub struct AnimeArtwork {
     pub background: Option<String>,
+    /// Larger than AniList's cover.
+    pub poster: Option<String>,
     pub logo: Option<String>,
     /// All in season 1: an AniList entry is one season.
     pub episodes: Vec<EpisodeInfo>,
@@ -279,6 +281,7 @@ fn parse_artwork(body: &str) -> Result<AnimeArtwork, TitleError> {
     episodes.sort_by_key(|e| e.number);
     Ok(AnimeArtwork {
         background: image("Fanart"),
+        poster: image("Poster"),
         // Where there is no logo an icon in a box is given instead, as a JPEG.
         logo: image("Clearlogo").filter(|u| u.ends_with(".png")),
         episodes,
@@ -454,10 +457,11 @@ mod tests {
 
     #[test]
     fn artwork_leaves_out_specials_and_boxed_logos() {
-        let body = r#"{"images":[{"coverType":"Fanart","url":"https://a/f.jpg"},{"coverType":"Clearlogo","url":"https://a/l.jpg"}],
+        let body = r#"{"images":[{"coverType":"Fanart","url":"https://a/f.jpg"},{"coverType":"Poster","url":"https://a/p.jpg"},{"coverType":"Clearlogo","url":"https://a/l.jpg"}],
             "episodes":{"10":{"title":{"en":"Ten"}},"2":{"title":{"x-jat":"Ni"},"image":"https://a/2.jpg"},"S1":{"title":{"en":"Extra"}}}}"#;
         let art = parse_artwork(body).unwrap();
         assert_eq!(art.background.as_deref(), Some("https://a/f.jpg"));
+        assert_eq!(art.poster.as_deref(), Some("https://a/p.jpg"));
         assert_eq!(art.logo, None);
         assert_eq!(
             art.episodes.iter().map(|e| e.number).collect::<Vec<_>>(),
