@@ -562,7 +562,8 @@ impl AniListClient {
     }
 
     pub fn detail(&self, id: i64) -> Result<Media, AniListError> {
-        let query = "query ($id: Int) { Media(id: $id, type: ANIME) {
+        // An id names an anime or a manga, never both.
+        let query = "query ($id: Int) { Media(id: $id) {
               id idMal title { romaji english native } coverImage { large extraLarge } bannerImage
               description(asHtml: false) episodes status nextAiringEpisode { episode } averageScore genres
               season seasonYear
