@@ -520,6 +520,18 @@ const PRELUDE: &str = r#"
         };
     }
 
+    // Requests and page loads run beside the script; this waits for the answer of one.
+    var later = function (fn, ms) { g.setTimeout(fn, ms); };
+    function answered(id, done) {
+        var answer = __shiroxTake(id);
+        if (answer == null) later(function () { answered(id, done); }, 10); else done(answer);
+    }
+    // A module can ask for a hundred pages at once; that many threads are too much for a TV.
+    var waiting = [], running = 0;
+    function next() {
+        while (running < 8 && waiting.length) { running++; waiting.shift()(); }
+    }
+
     g.fetchv2 = function (url, headers, method, body, extra) {
         var h = headers || {}, m = method || 'GET', b = body || null;
         if (typeof headers === 'boolean' || typeof headers === 'string') {
@@ -535,8 +547,15 @@ const PRELUDE: &str = r#"
         }
         if (typeof b === 'object' && b !== null) b = JSON.stringify(b);
         return new Promise(function (resolve, reject) {
-            var r = JSON.parse(__shiroxFetch(String(url), JSON.stringify(h || {}), String(m), b == null ? null : String(b)));
-            if (r.error) reject(r.error); else resolve(response(r));
+            waiting.push(function () {
+                answered(__shiroxFetch(String(url), JSON.stringify(h || {}), String(m), b == null ? null : String(b)), function (answer) {
+                    running--;
+                    next();
+                    var r = JSON.parse(answer);
+                    if (r.error) reject(r.error); else resolve(response(r));
+                });
+            });
+            next();
         });
     };
     // Shirox's own soraFetch, not a module's global of that name: a module that defines its own
@@ -556,14 +575,11 @@ const PRELUDE: &str = r#"
 
     // networkFetch loads a page in the app's hidden web view and answers with the addresses it
     // requested. It runs beside the script, so several at once don't wait for each other.
-    var later = function (fn, ms) { g.setTimeout(fn, ms); };
     function webFetch(url, o) {
         return new Promise(function (resolve, reject) {
             var id = __shiroxWebStart(String(url || ''), JSON.stringify(o));
             if (id < 0) { reject('networkFetch (a hidden web view) is not available on this platform'); return; }
-            (function poll() {
-                var answer = __shiroxWebTake(id);
-                if (answer == null) { later(poll, 50); return; }
+            answered(id, function (answer) {
                 var r;
                 try { r = JSON.parse(answer); } catch (e) { reject('networkFetch: ' + e); return; }
                 r.requests = r.requests || [];
@@ -574,7 +590,7 @@ const PRELUDE: &str = r#"
                     htmlCaptured: !!r.html, cookiesCaptured: !!r.cookies,
                     elementsClicked: r.elementsClicked || [], waitResults: r.waitResults || {}
                 });
-            })();
+            });
         });
     }
     function list(x) { return x == null ? [] : Array.isArray(x) ? x : [x]; }
@@ -845,61 +861,72 @@ pub trait WebFetcher: Send + Sync {
     fn fetch(&self, url: String, options: String) -> String;
 }
 
-/// Page loads a script has started: none while loading, the answer once done.
-type WebLoads = Arc<Mutex<HashMap<i32, Option<String>>>>;
-
-fn install_web_fetch(ctx: &Ctx<'_>, web: Option<Arc<dyn WebFetcher>>) -> rquickjs::Result<()> {
-    let globals = ctx.globals();
-    let loads = WebLoads::default();
-    let next_id = AtomicI32::new(0);
-    let started = loads.clone();
-    globals.set(
-        "__shiroxWebStart",
-        Function::new(ctx.clone(), move |url: String, options: String| -> i32 {
-            let Some(web) = web.clone() else { return -1 };
-            let id = next_id.fetch_add(1, Ordering::Relaxed);
-            let loads = started.clone();
-            loads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, None);
-            std::thread::spawn(move || {
-                let answer = web.fetch(url, options);
-                loads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, Some(answer));
-            });
-            id
-        })?,
-    )?;
-    globals.set(
-        "__shiroxWebTake",
-        Function::new(ctx.clone(), move |id: i32| -> Option<String> {
-            let mut loads = loads.lock().unwrap_or_else(|e| e.into_inner());
-            let answer = loads.get_mut(&id)?.take()?;
-            loads.remove(&id);
-            Some(answer)
-        })?,
-    )
+/// Requests and page loads a script has started: none while loading, the answer once done.
+#[derive(Clone, Default)]
+struct Loads {
+    answers: Arc<Mutex<HashMap<i32, Option<String>>>>,
+    next_id: Arc<AtomicI32>,
 }
 
-fn install_natives(
+impl Loads {
+    fn start(&self, work: impl FnOnce() -> String + Send + 'static) -> i32 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let answers = self.answers.clone();
+        let put = move |answer| {
+            answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, answer)
+        };
+        put(None);
+        std::thread::spawn(move || put(Some(work())));
+        id
+    }
+
+    fn take(&self, id: i32) -> Option<String> {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = answers.get_mut(&id)?.take()?;
+        answers.remove(&id);
+        Some(answer)
+    }
+}
+
+fn install_loads(
     ctx: &Ctx<'_>,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    web: Option<Arc<dyn WebFetcher>>,
     wall: Arc<Mutex<Option<String>>>,
 ) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     let agent = agent();
+    let loads = Loads::default();
+    let requests = loads.clone();
     globals.set(
         "__shiroxFetch",
         Function::new(
             ctx.clone(),
             move |url: String, headers: String, method: String, body: Option<String>| {
-                fetch_for_script(&agent, &url, &headers, &method, body, &wall)
+                let (agent, wall) = (agent.clone(), wall.clone());
+                requests
+                    .start(move || fetch_for_script(&agent, &url, &headers, &method, body, &wall))
             },
         )?,
     )?;
+    let pages = loads.clone();
+    globals.set(
+        "__shiroxWebStart",
+        Function::new(ctx.clone(), move |url: String, options: String| -> i32 {
+            let Some(web) = web.clone() else { return -1 };
+            pages.start(move || web.fetch(url, options))
+        })?,
+    )?;
+    globals.set(
+        "__shiroxTake",
+        Function::new(ctx.clone(), move |id: i32| loads.take(id))?,
+    )
+}
+
+fn install_natives(ctx: &Ctx<'_>, logs: Arc<Mutex<VecDeque<String>>>) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
     globals.set(
         "__shiroxLog",
         Function::new(ctx.clone(), move |level: String, message: String| {
@@ -1073,8 +1100,8 @@ impl ModuleRunner {
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         let wall = Arc::new(Mutex::new(None));
         context.with(|ctx| {
-            install_natives(&ctx, logs.clone(), wall.clone()).map_err(setup)?;
-            install_web_fetch(&ctx, web).map_err(setup)?;
+            install_natives(&ctx, logs.clone()).map_err(setup)?;
+            install_loads(&ctx, web, wall.clone()).map_err(setup)?;
             ctx.eval::<(), _>(PRELUDE)
                 .map_err(|e| ModuleError::Script {
                     detail: exception_text(&ctx, e),
@@ -1349,6 +1376,56 @@ mod tests {
         );
         assert!(matches!(runner(script).search("x".into()),
             Err(ModuleError::Script { detail }) if detail.contains("not available")));
+    }
+
+    /// A site that takes 300 ms to answer, whatever the address.
+    fn slow_site() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut stream = stream.unwrap();
+                    let _ = stream.read(&mut [0; 1024]);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn requests_run_side_by_side() {
+        let port = slow_site();
+        let r = runner(
+            r#"
+            async function searchResults(site) {
+                const texts = await Promise.all([1, 2, 3, 4].map(async n => (await fetchv2(site + n)).text()));
+                return JSON.stringify([{ title: texts.join(), image: '', href: 'x' }]);
+            }
+            async function extractEpisodes(site) {
+                const won = await Promise.race([
+                    fetchv2(site).then(() => 9),
+                    new Promise(done => setTimeout(done, 50, 1))
+                ]);
+                return JSON.stringify([{ number: won, href: 'x' }]);
+            }"#,
+        );
+        let site = format!("http://127.0.0.1:{port}/");
+        let started = Instant::now();
+        assert_eq!(r.search(site.clone()).unwrap()[0].title, "ok,ok,ok,ok");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "one after the other"
+        );
+        // A module's own limit on a slow site works.
+        assert_eq!(r.episodes(site.clone()).unwrap()[0].number, 1.0);
+        // What was left behind doesn't disturb the next call.
+        assert_eq!(r.search(site).unwrap()[0].title, "ok,ok,ok,ok");
     }
 
     /// A site that wants a check unless the request has the pass and the browser it was given to.
